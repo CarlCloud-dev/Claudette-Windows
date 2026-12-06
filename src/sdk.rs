@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use futures_util::FutureExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
 use crate::args::{RemoteExtras, parse_args, remote_args};
@@ -120,7 +119,7 @@ pub async fn session(config: &Config, argv: &[String], cwd: &Path) -> anyhow::Re
             }
         }
     };
-    let (mut int, mut term, mut hup) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
+    let mut signals = crate::platform::Signals::new()?;
     let code = loop {
         tokio::select! {
             item = output.recv() => match item {
@@ -129,9 +128,7 @@ pub async fn session(config: &Config, argv: &[String], cwd: &Path) -> anyhow::Re
                 None => break tunnel.wait().await,
             },
             code = tunnel.wait() => break code,
-            _ = int.recv() => tunnel.signal(libc::SIGTERM).await,
-            _ = term.recv() => tunnel.signal(libc::SIGTERM).await,
-            _ = hup.recv() => tunnel.signal(libc::SIGTERM).await,
+            _ = signals.next() => tunnel.signal(crate::platform::TERMINATE).await,
         }
     };
     while let Ok((chan, Some(bytes))) = output.try_recv() {

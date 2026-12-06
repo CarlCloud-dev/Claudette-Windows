@@ -33,7 +33,7 @@ pub fn project_key(dir: &Path) -> String {
     {
         return name;
     }
-    let path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().into_owned();
+    let path = crate::platform::canonical_path_string(dir);
     let name: String = path.encode_utf16().map(|c| if c < 128 && (c as u8).is_ascii_alphanumeric() { c as u8 as char } else { '-' }).collect();
     if name.len() <= MAX_KEY {
         return name;
@@ -76,7 +76,7 @@ impl TranscriptMirror {
         static BELOW_PROJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/projects/[^/]+/(.+)$").expect("valid pattern"));
         let normalized = remote_file.replace('\\', "/");
         let rest = BELOW_PROJECT.captures(&normalized)?.get(1)?.as_str();
-        if rest.split('/').any(|part| part == "..") {
+        if rest.split('/').any(|part| part.is_empty() || part == "." || part == ".." || (cfg!(windows) && part.contains(':'))) {
             return None;
         }
         Some(self.dir.join(rest))

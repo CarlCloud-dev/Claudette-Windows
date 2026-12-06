@@ -3,6 +3,10 @@ pub mod cli;
 pub mod config;
 mod desktop;
 pub mod local;
+#[cfg(unix)]
+mod oauth;
+#[cfg(windows)]
+#[path = "oauth_windows.rs"]
 mod oauth;
 
 use std::path::PathBuf;

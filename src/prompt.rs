@@ -149,10 +149,15 @@ fn memory_imports(text: &str) -> Vec<String> {
 }
 
 fn os_version() -> String {
+    #[cfg(windows)]
+    return "Windows".to_owned();
+    #[cfg(unix)]
+    {
     let u = nix::sys::utsname::uname();
     match u {
         Ok(u) => format!("{} {}", u.sysname().to_string_lossy(), u.release().to_string_lossy()),
         Err(_) => std::env::consts::OS.to_owned(),
+    }
     }
 }
 

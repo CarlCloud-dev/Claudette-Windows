@@ -26,7 +26,8 @@ impl Decision {
 }
 
 fn is_compound(command: &str) -> bool {
-    command.contains([';', '&', '|', '`', '<', '>', '\n']) || command.contains("$(")
+    command.contains([';', '&', '|', '`', '<', '>', '\n', '\r']) || command.contains("$(")
+        || (cfg!(windows) && command.contains(['(', ')', '{', '}', '[', ']', '$', '#']))
 }
 
 pub fn command_prefix(command: &str) -> Option<String> {

@@ -53,10 +53,12 @@ fn row(mark: &str, label: &str, value: impl std::fmt::Display) {
 }
 
 pub async fn run(command: &str, args: &[String], prefix: &str, cwd: &Path) -> anyhow::Result<i32> {
+    #[cfg(unix)]
     if command == "update" {
         anyhow::ensure!(args.len() <= 1, "`{prefix}update` takes at most a version; {}", see_help(prefix));
         return crate::update::update(args.first().map(String::as_str), prefix).await;
     }
+    #[cfg(unix)]
     let notice = std::io::IsTerminal::is_terminal(&std::io::stderr()).then(|| tokio::spawn(crate::update::notice(prefix.to_owned())));
     let code = match command {
         "" | "help" => {
@@ -72,19 +74,27 @@ pub async fn run(command: &str, args: &[String], prefix: &str, cwd: &Path) -> an
             crate::log::open(config.log_file.clone());
             doctor(&config, prefix, cwd).await?
         }
+        #[cfg(unix)]
         "setup" => match args {
             [] => crate::setup::setup(prefix, false).await?,
             [flag] if flag == "--unanswered" => crate::setup::setup(prefix, true).await?,
             _ => bail!("`{prefix}setup` takes no arguments; {}", see_help(prefix)),
         },
+        #[cfg(unix)]
         "browser" => {
             anyhow::ensure!(args.len() <= 1, "`{prefix}browser` takes at most a URL; {}", see_help(prefix));
             let config = Config::load()?;
             crate::log::open(config.log_file.clone());
             crate::run::browse(&config, args.first().map(String::as_str), prefix).await?
         }
+        #[cfg(windows)]
+        "setup" => {
+            println!("Set host and remote_claude in {}", crate::config::config_file().display());
+            0
+        }
         other => bail!("unknown command `{prefix}{other}`; {}", see_help(prefix)),
     };
+    #[cfg(unix)]
     if let Some(notice) = notice
         && let Ok(Ok(Some(line))) = tokio::time::timeout(crate::update::CHECK_TIMEOUT, notice).await
     {
@@ -170,7 +180,9 @@ async fn doctor(config: &Config, prefix: &str, cwd: &Path) -> anyhow::Result<i32
             code = 1;
         }
     }
+    #[cfg(unix)]
     let links = text!("links", "链接");
+    #[cfg(unix)]
     match (config.browser, viahost::camoufox::find(&crate::run::browser_store().dir)) {
         (Some(crate::config::Browser::Managed), Some(found)) => {
             let version = found.version().unwrap_or_default();

@@ -1,17 +1,30 @@
+#[cfg(unix)]
 pub mod builds;
+#[cfg(unix)]
 pub mod config;
+#[cfg(unix)]
 pub mod holder;
+#[cfg(windows)]
+pub mod holder {
+    pub const SENT_AT: &str = "claudetteSentAt";
+    pub const DECIDED: &str = "claudetteDecision";
+}
+#[cfg(unix)]
 pub mod near;
+#[cfg(unix)]
 pub mod reclaim;
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
+#[cfg(unix)]
 pub fn control_path(run: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/claudette-{run}.holder"))
 }
 
+#[cfg(unix)]
 pub fn relay_path(run: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/claudette-{run}.relay"))
 }
@@ -32,6 +45,7 @@ pub fn inbox_server(run: &str) -> Map<String, Value> {
     server
 }
 
+#[cfg(unix)]
 pub fn main(args: &[String]) -> i32 {
     forget_ssh_session();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime");
@@ -63,12 +77,14 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
+#[cfg(unix)]
 fn forget_ssh_session() {
     for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|n| n.starts_with("SSH_"))) {
         unsafe { std::env::remove_var(name) };
     }
 }
 
+#[cfg(unix)]
 fn relay(socket: &str) -> i32 {
     use std::io::{Read, Write};
     let Ok(mut conn) = std::os::unix::net::UnixStream::connect(socket) else {
@@ -91,6 +107,7 @@ fn relay(socket: &str) -> i32 {
     }
 }
 
+#[cfg(unix)]
 async fn probe() -> i32 {
     use tokio::io::AsyncReadExt;
     let mut input = String::new();
@@ -108,6 +125,7 @@ async fn probe() -> i32 {
     0
 }
 
+#[cfg(unix)]
 async fn desktop(socket: &str, request: &str, send_stdin: bool) -> i32 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let Ok(mut conn) = tokio::net::UnixStream::connect(socket).await else {
@@ -143,11 +161,12 @@ async fn desktop(socket: &str, request: &str, send_stdin: bool) -> i32 {
     }
 }
 
+#[cfg(unix)]
 fn valid_run(run: &str) -> bool {
     run.len() == 16 && run.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -18,14 +18,23 @@ mod relay;
 mod run;
 mod sdk;
 mod settings;
+#[cfg(unix)]
 mod setup;
 mod sockets;
 mod ssh;
 mod text;
 mod tools;
 mod tunnel;
+#[cfg(unix)]
 mod update;
+#[cfg(windows)]
+mod update {
+    pub fn version_tuple(version: &str) -> Vec<u64> {
+        version.trim_start_matches('v').split('.').filter_map(|part| part.parse().ok()).collect()
+    }
+}
 mod userconfig;
+mod platform;
 
 use anyhow::bail;
 
@@ -47,7 +56,10 @@ async fn run(argv: Vec<String>) -> anyhow::Result<i32> {
     match argv.first().map(String::as_str) {
         Some(first) if first.starts_with(prefix.as_str()) => return commands::run(&first[prefix.len()..], &argv[1..], &prefix, &cwd).await,
         Some("mcp") => return mcp::cli::run(&argv, &cwd).await,
+        #[cfg(unix)]
         Some("plugin" | "plugins") => return run::plugin_command(&Config::load()?, &argv, &cwd).await,
+        #[cfg(windows)]
+        Some("plugin" | "plugins") => bail!("Use the local Claude Code installation to manage Windows plugins"),
         Some(command @ ("agents" | "attach" | "respawn" | "stop" | "kill" | "rm" | "logs")) => bail!("{}", BACKGROUND.replace("{what}", &format!("`claude {command}`"))),
         _ => {}
     }
@@ -55,6 +67,7 @@ async fn run(argv: Vec<String>) -> anyhow::Result<i32> {
         bail!("{}", BACKGROUND.replace("{what}", "`--bg`"));
     }
     let session = !is_stream_json_session(&argv) && !is_claude_command(&argv);
+    #[cfg(unix)]
     if session && run::is_tty() {
         setup::setup(&prefix, true).await?;
     }
@@ -72,6 +85,7 @@ async fn run(argv: Vec<String>) -> anyhow::Result<i32> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let _ = rustls::crypto::ring::default_provider().install_default();
+    #[cfg(unix)]
     if args.first().map(String::as_str) == Some("__helper") {
         std::process::exit(helper::main(&args[1..]));
     }
@@ -81,6 +95,7 @@ fn main() {
         1
     });
     kill_all_commands();
+    #[cfg(unix)]
     viahost::release();
     std::process::exit(code);
 }

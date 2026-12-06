@@ -35,7 +35,12 @@ fn os_machine_id() -> Option<String> {
 pub fn machine() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
-        let id = os_machine_id().unwrap_or_else(|| nix::unistd::gethostname().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default());
+        let id = os_machine_id().unwrap_or_else(|| {
+            #[cfg(windows)]
+            return std::env::var("COMPUTERNAME").unwrap_or_default();
+            #[cfg(unix)]
+            nix::unistd::gethostname().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default()
+        });
         hex(&Sha256::digest(format!("claudette:{id}")), 12)
     })
 }

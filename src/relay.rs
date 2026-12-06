@@ -231,6 +231,47 @@ impl Relay {
 
     async fn rewrite_initialize(&self, request: &mut Object) {
         let mut servers: Vec<String> = request.get("sdkMcpServers").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+        // Recent SDK hosts can send HTTP and stdio servers in initialize rather
+        // than mcp_set_servers. Keep their addresses, commands and headers here.
+        if let Some(Value::Object(initial)) = request.remove("mcpServers") {
+            let mut passthrough = Object::new();
+            for (name, value) in initial {
+                let Some(config) = value.as_object() else {
+                    passthrough.insert(name, value);
+                    continue;
+                };
+                if !matches!(str_field(config, "type"), Some("http" | "sse" | "stdio" | "streamable-http"))
+                    && !(config.contains_key("command") && !config.contains_key("type"))
+                {
+                    passthrough.insert(name, value);
+                    continue;
+                }
+                if (name == SERVER && self.local.is_some()) || servers.contains(&name)
+                    || self.remote_servers.iter().any(|(existing, _)| existing == &name)
+                {
+                    continue;
+                }
+                let bridge = self.bridge(&name, LocalServer { config: config.clone(), source: Source::Caller });
+                let replaced = self.endpoints.lock().unwrap().insert(name.clone(), bridge);
+                if let Some(endpoint) = replaced {
+                    endpoint.close().await;
+                }
+                let sdk = sdk_entry(&name, config);
+                // Keep the modern initialize entry, but describe the SDK
+                // endpoint rather than sending the local transport details.
+                passthrough.insert(name.clone(), sdk.clone());
+                let mut options = sdk;
+                if let Some(options) = options.as_object_mut() {
+                    options.remove("type");
+                    options.remove("name");
+                }
+                object_entry(request, "sdkMcpServerConfigs").insert(name.clone(), options);
+                servers.push(name);
+            }
+            if !passthrough.is_empty() {
+                request.insert("mcpServers".into(), Value::Object(passthrough));
+            }
+        }
         let own = self.local.as_ref().map(|_| SERVER.to_owned());
         for name in own.into_iter().chain(self.config_server_configs.iter().map(|(n, _)| n.clone())) {
             if !servers.contains(&name) {

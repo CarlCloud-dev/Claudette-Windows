@@ -1,4 +1,8 @@
 mod agents;
+#[cfg(unix)]
+mod bash;
+#[cfg(windows)]
+#[path = "powershell.rs"]
 mod bash;
 mod edit;
 mod glob;

@@ -13,10 +13,17 @@ pub struct Config {
 }
 
 pub fn home() -> PathBuf {
+    #[cfg(windows)]
+    return std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\"));
+    #[cfg(unix)]
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub fn claudette_dir() -> PathBuf {
+    #[cfg(windows)]
+    return std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .unwrap_or_else(|| home().join("AppData").join("Local")).join("Claudette-Windows");
+    #[cfg(unix)]
     home().join(".config").join("claudette")
 }
 
@@ -35,7 +42,7 @@ fn platform_runtime_dir() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf8(buf)?))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn platform_runtime_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from)
         && dir.is_dir()
@@ -45,6 +52,7 @@ fn platform_runtime_dir() -> anyhow::Result<PathBuf> {
     private_tmp_dir()
 }
 
+#[cfg(unix)]
 pub fn private_tmp_dir() -> anyhow::Result<PathBuf> {
     let dir = PathBuf::from(format!("/tmp/claudette-{}", nix::unistd::getuid()));
     if let Err(e) = nix::unistd::mkdir(&dir, nix::sys::stat::Mode::from_bits_truncate(0o700))
@@ -56,12 +64,28 @@ pub fn private_tmp_dir() -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
+#[cfg(unix)]
 fn check_private(dir: &std::path::Path) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(dir)?;
     let uid = nix::unistd::getuid().as_raw();
     anyhow::ensure!(meta.is_dir() && meta.uid() == uid, "{} is not a folder this user owns", dir.display());
     anyhow::ensure!(meta.mode() & 0o022 == 0, "{} can be written by other users", dir.display());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn platform_runtime_dir() -> anyhow::Result<PathBuf> {
+    let dir = claudette_dir().join("runtime");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn check_private(dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    anyhow::ensure!(meta.is_dir() && meta.file_attributes() & 0x400 == 0, "invalid runtime directory");
     Ok(())
 }
 
@@ -168,7 +192,7 @@ pub const BATCH: [&str; 2] = ["-o", "BatchMode=yes"];
 
 
 pub fn is_ssh_binary(command: &str) -> bool {
-    command == "ssh" || command.ends_with("/ssh")
+    command.rsplit(['/', '\\']).next().is_some_and(|name| name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("ssh.exe"))
 }
 
 pub fn prefix() -> anyhow::Result<String> {
@@ -189,13 +213,21 @@ impl Config {
                 ssh.extend(KEEPALIVE.iter().map(|s| (*s).to_owned()));
             }
             ssh
+        } else if cfg!(windows) {
+            ["ssh.exe", "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"]
+                .into_iter().chain(KEEPALIVE).map(str::to_owned).collect()
         } else {
+            #[cfg(unix)]
+            {
             let mut ssh: Vec<String> = ["ssh", "-o", "ControlMaster=auto"].iter().map(|s| (*s).to_owned()).collect();
             ssh.push("-o".into());
             ssh.push(format!("ControlPath={}/%C", private_tmp_dir()?.display()));
             ssh.extend(["-o", "ControlPersist=10m"].iter().map(|s| (*s).to_owned()));
             ssh.extend(KEEPALIVE.iter().map(|s| (*s).to_owned()));
             ssh
+            }
+            #[cfg(windows)]
+            unreachable!()
         };
         if is_ssh_binary(&ssh[0]) && !crate::run::is_tty() {
             ssh.extend(BATCH.iter().map(|s| (*s).to_owned()));
@@ -205,7 +237,7 @@ impl Config {
             ssh,
             remote_claude: s.text("remote_claude")?.unwrap_or_else(|| "claude".into()),
             forward_env: s.list("forward_env", |v| v.split(',').map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect())?.unwrap_or_default(),
-            forward_claude_env: s.switch("forward_claude_env")?.unwrap_or(true),
+            forward_claude_env: s.switch("forward_claude_env")?.unwrap_or(!cfg!(windows)),
             log_file: s.text("log")?,
             detach_timeout: s.duration("detach_timeout")?.unwrap_or(12 * 3600),
             browser: s.text("browser")?.as_deref().map(parse_browser).transpose()?.flatten(),

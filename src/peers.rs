@@ -5,7 +5,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+#[cfg(unix)]
+use crate::platform::LocalStream as UnixStream;
+#[cfg(windows)]
+use crate::platform::LocalStream;
+#[cfg(windows)]
+type UnixStream = tokio::io::DuplexStream;
 
 use crate::json::{Object, str_field};
 
@@ -163,7 +168,7 @@ pub fn set_status(status: Status) {
 }
 
 pub async fn serve_connection(agent: Arc<Agent>, conn: UnixStream) {
-    let (read, mut write) = conn.into_split();
+    let (read, mut write) = tokio::io::split(conn);
     let mut line = String::new();
     let read = tokio::time::timeout(ASK_TIMEOUT, BufReader::new(read).read_line(&mut line)).await;
     let answer = match (read, serde_json::from_str::<Value>(&line)) {
@@ -176,8 +181,8 @@ pub async fn serve_connection(agent: Arc<Agent>, conn: UnixStream) {
 
 async fn ask(socket: &Path, request: &Value) -> Result<Value, String> {
     let exchange = async {
-        let conn = UnixStream::connect(socket).await.map_err(|e| e.to_string())?;
-        let (read, mut write) = conn.into_split();
+        let conn = crate::platform::LocalStream::connect(socket).await.map_err(|e| e.to_string())?;
+        let (read, mut write) = tokio::io::split(conn);
         write.write_all(format!("{request}\n").as_bytes()).await.map_err(|e| e.to_string())?;
         let mut line = String::new();
         BufReader::new(read).read_line(&mut line).await.map_err(|e| e.to_string())?;
@@ -203,10 +208,12 @@ impl Peer {
     }
 }
 
+#[cfg(unix)]
 fn process_alive(pid: i32) -> bool {
     !matches!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None), Err(nix::errno::Errno::ESRCH))
 }
 
+#[cfg(unix)]
 pub async fn list(root: &Path, own: Option<&Path>) -> Vec<Peer> {
     use std::os::unix::fs::MetadataExt;
     let uid = nix::unistd::getuid().as_raw();
@@ -245,6 +252,11 @@ pub async fn list(root: &Path, own: Option<&Path>) -> Vec<Peer> {
     let mut peers: Vec<Peer> = futures_util::future::join_all(asks).await.into_iter().flatten().collect();
     peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.started.cmp(&b.started)).then(a.id.cmp(&b.id)));
     peers
+}
+
+#[cfg(windows)]
+pub async fn list(_root: &Path, _own: Option<&Path>) -> Vec<Peer> {
+    Vec::new()
 }
 
 pub fn resolve<'a>(peers: &'a [Peer], to: &str) -> Result<&'a Peer, String> {

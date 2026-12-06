@@ -8,7 +8,7 @@ use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use crate::platform::LocalStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
@@ -77,20 +77,34 @@ impl Build {
     }
 
     fn bytes(&self) -> std::io::Result<Vec<u8>> {
+        #[cfg(unix)]
         use std::os::unix::fs::FileExt;
         let mut bytes = vec![0; usize::try_from(self.file.metadata()?.len()).unwrap_or(usize::MAX)];
+        #[cfg(unix)]
         self.file.read_exact_at(&mut bytes, 0)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let n = self.file.seek_read(&mut bytes[offset..], offset as u64)?;
+                if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+                offset += n;
+            }
+        }
         Ok(bytes)
     }
 }
 
 fn builds() -> Vec<Build> {
     let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else { return vec![] };
-    let mut found = vec![(platform(), exe.clone())];
+    let mut found = Vec::new();
+    #[cfg(unix)]
+    found.push((platform(), exe.clone()));
     if let Some(dir) = exe.parent() {
         for p in PLATFORMS {
             let path = dir.join(format!("claudette-{p}"));
-            if p != platform() && path.is_file() {
+            if (cfg!(windows) || p != platform()) && path.is_file() {
                 found.push((p, path));
             }
         }
@@ -260,7 +274,6 @@ impl Tunnel {
     }
 
     pub async fn attach_stdio(&self, mut output: Output, tty: bool) -> anyhow::Result<i32> {
-        use tokio::signal::unix::{SignalKind, signal};
         let _held = tty.then(crate::log::hold_warnings);
         let _raw = tty.then(RawMode::enter).flatten();
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
@@ -282,8 +295,9 @@ impl Tunnel {
                 }
             }
         });
-        let (mut winch, mut int, mut term, mut hup) =
-            (signal(SignalKind::window_change())?, signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
+        let mut signals = crate::platform::Signals::new()?;
+        let mut resize = tokio::time::interval(Duration::from_millis(200));
+        let mut last_size = terminal_size();
         let mut stdin_open = true;
         let code = loop {
             tokio::select! {
@@ -301,14 +315,13 @@ impl Tunnel {
                         }
                     }
                 },
-                _ = winch.recv() => {
-                    if let Some((rows, cols)) = terminal_size() {
+                _ = resize.tick(), if tty => {
+                    if let Some((rows, cols)) = terminal_size().filter(|size| Some(*size) != last_size) {
+                        last_size = Some((rows, cols));
                         self.resize(rows, cols).await;
                     }
                 }
-                _ = int.recv() => self.signal(libc::SIGINT).await,
-                _ = term.recv() => self.signal(libc::SIGTERM).await,
-                _ = hup.recv() => self.signal(libc::SIGHUP).await,
+                signal = signals.next() => self.signal(signal).await,
                 code = self.wait() => break code?,
             }
         };
@@ -330,14 +343,22 @@ fn write_out(chan: u32, bytes: &[u8]) {
     }
 }
 
+#[cfg(windows)]
+pub use crate::platform::terminal_size;
+#[cfg(windows)]
+pub use crate::platform::RawMode;
+
+#[cfg(unix)]
 pub fn terminal_size() -> Option<(u16, u16)> {
     let mut size = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
     let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ as _, &mut size) } == 0;
     (ok && size.ws_row > 0 && size.ws_col > 0).then_some((size.ws_row, size.ws_col))
 }
 
+#[cfg(unix)]
 pub struct RawMode(nix::sys::termios::Termios);
 
+#[cfg(unix)]
 impl RawMode {
     pub fn enter() -> Option<RawMode> {
         use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
@@ -350,6 +371,7 @@ impl RawMode {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
         let _ = nix::sys::termios::tcsetattr(std::io::stdin(), nix::sys::termios::SetArg::TCSANOW, &self.0);
@@ -543,14 +565,14 @@ async fn handle(frame: Frame, out: &mpsc::UnboundedSender<(u32, Option<Vec<u8>>)
 
 async fn open(chan: u32, local: Option<PathBuf>, sockets: &Sockets, link: &Arc<Link>) {
     let conn = match local {
-        Some(path) => UnixStream::connect(&path).await.ok(),
+        Some(path) => LocalStream::connect(&path).await.ok(),
         None => None,
     };
     let Some(conn) = conn else {
         link.send(&Frame::Close(chan)).await;
         return;
     };
-    let (mut read, mut write) = conn.into_split();
+    let (mut read, mut write) = tokio::io::split(conn);
     let (tx, mut rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
     sockets.lock().unwrap().insert(chan, tx);
     let cleanup = sockets.clone();

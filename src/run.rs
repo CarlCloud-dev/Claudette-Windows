@@ -13,12 +13,18 @@ use crate::tools::Workspace;
 use crate::userconfig::{Delivery, UserConfig};
 
 pub fn is_tty() -> bool {
-    unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 }
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(windows)]
+    return status.code().unwrap_or(1);
+    #[cfg(unix)]
+    {
     use std::os::unix::process::ExitStatusExt;
     status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+    }
 }
 
 pub async fn passthrough(config: &Config, argv: &[String], cwd: &Path) -> anyhow::Result<i32> {
@@ -31,6 +37,7 @@ pub async fn passthrough(config: &Config, argv: &[String], cwd: &Path) -> anyhow
     result
 }
 
+#[cfg(unix)]
 pub async fn browse(config: &Config, url: Option<&str>, prefix: &str) -> anyhow::Result<i32> {
     let Some(opener) = opener(config) else {
         anyhow::bail!(text!(
@@ -60,6 +67,7 @@ pub async fn browse(config: &Config, url: Option<&str>, prefix: &str) -> anyhow:
     Ok(code)
 }
 
+#[cfg(unix)]
 async fn wait_for_quit(opener: &viahost::Opener) -> anyhow::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let (mut int, mut term, mut hup) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?, signal(SignalKind::hangup())?);
@@ -77,6 +85,7 @@ async fn wait_for_quit(opener: &viahost::Opener) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn opener(config: &Config) -> Option<Arc<viahost::Opener>> {
     let window = match config.browser? {
         crate::config::Browser::Managed => viahost::Window::Managed,
@@ -85,6 +94,7 @@ fn opener(config: &Config) -> Option<Arc<viahost::Opener>> {
     Some(Arc::new(viahost::Opener::new(browser_store(), viahost::Remote { host: config.host.clone(), ssh: config.ssh.clone() }, window)))
 }
 
+#[cfg(unix)]
 pub fn browser_store() -> viahost::Store {
     let prefix = crate::config::prefix().unwrap_or_else(|_| "+".into());
     viahost::Store {
@@ -93,6 +103,11 @@ pub fn browser_store() -> viahost::Store {
         setup_command: format!("claudette {prefix}setup"),
         managed_hint: format!("`claudette {prefix}setup` can switch to the managed browser"),
     }
+}
+
+#[cfg(windows)]
+fn opener(_config: &Config) -> Option<Arc<crate::sockets::BrowserOpener>> {
+    None
 }
 
 async fn run_remote(config: &Config, mut forwards: Forwards, command: String) -> anyhow::Result<i32> {
@@ -113,6 +128,7 @@ async fn run_remote(config: &Config, mut forwards: Forwards, command: String) ->
     code
 }
 
+#[cfg(unix)]
 fn recorded_marketplace_paths() -> Vec<PathBuf> {
     let user = settings::user_dir();
     let read = |p: PathBuf| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
@@ -131,6 +147,7 @@ fn recorded_marketplace_paths() -> Vec<PathBuf> {
     paths
 }
 
+#[cfg(unix)]
 pub async fn plugin_command(config: &Config, argv: &[String], cwd: &Path) -> anyhow::Result<i32> {
     let hub = SocketHub::new()?;
     let mut forwards = Forwards::new();

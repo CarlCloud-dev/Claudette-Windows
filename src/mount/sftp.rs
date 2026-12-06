@@ -14,6 +14,23 @@ use crate::settings::{Callbacks, SETTINGS_FILES};
 
 const HIDDEN: [&str; 2] = [".git", "node_modules"];
 
+fn hidden(name: &std::ffi::OsStr) -> bool {
+    HIDDEN.iter().any(|h| name == *h || (cfg!(windows) && name.to_string_lossy().eq_ignore_ascii_case(h)))
+}
+
+#[cfg(windows)]
+fn windows_component(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if name.contains([':', '*', '?', '<', '>', '|', '"']) || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        && !["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+        })
+}
+
 fn is_writable(relative: &Path) -> bool {
     let all: Vec<&str> = relative
         .components()
@@ -27,8 +44,12 @@ fn is_writable(relative: &Path) -> bool {
 }
 
 fn open_regular(options: &OpenOptions, path: &Path) -> Result<FsFile, StatusCode> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(unix)]
     let file = options.clone().custom_flags(libc::O_NONBLOCK).open(path).map_err(|e| io_status(&e))?;
+    #[cfg(windows)]
+    let file = options.open(path).map_err(|e| io_status(&e))?;
     if !file.metadata().map_err(|e| io_status(&e))?.is_file() {
         return Err(StatusCode::OpUnsupported);
     }
@@ -137,14 +158,19 @@ impl Project {
         for component in Path::new(path).components() {
             match component {
                 Component::Normal(name) => {
-                    if HIDDEN.iter().any(|h| name == *h) {
+                    if hidden(name) {
                         return Err(StatusCode::NoSuchFile);
+                    }
+                    #[cfg(windows)]
+                    if !windows_component(name) {
+                        return Err(StatusCode::OpUnsupported);
                     }
                     out.push(name);
                 }
                 Component::ParentDir => {
                     out.pop();
                 }
+                Component::Prefix(_) => return Err(StatusCode::OpUnsupported),
                 _ => {}
             }
         }
@@ -156,7 +182,7 @@ impl Project {
         let local = self.root.join(&relative);
         let real = local.canonicalize().map_err(|e| io_status(&e))?;
         let inside = real.strip_prefix(&self.root).map_err(|_| StatusCode::NoSuchFile)?;
-        if inside.components().any(|c| HIDDEN.iter().any(|h| c.as_os_str() == *h)) {
+        if inside.components().any(|c| hidden(c.as_os_str())) {
             return Err(StatusCode::NoSuchFile);
         }
         let is_dir = real.is_dir();
@@ -314,8 +340,12 @@ impl russh_sftp::server::Handler for Project {
             let local = self.writable(&filename)?;
             let file = open_regular(&OpenOptions::from(pflags), &local)?;
             if let Some(mode) = attrs.permissions.filter(|_| pflags.contains(OpenFlags::CREATE)) {
+                #[cfg(unix)]
                 use std::os::unix::fs::PermissionsExt;
+                #[cfg(unix)]
                 let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
+                #[cfg(windows)]
+                let _ = mode;
             }
             file
         } else {
@@ -1052,8 +1082,12 @@ impl Sessions {
         }
         let file = open_regular(&OpenOptions::from(pflags), &local)?;
         if let Some(mode) = attrs.permissions.filter(|_| pflags.contains(OpenFlags::CREATE)) {
+            #[cfg(unix)]
             use std::os::unix::fs::PermissionsExt;
+            #[cfg(unix)]
             let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
+            #[cfg(windows)]
+            let _ = mode;
         }
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(SessionOpen::File { file, lines: LineWriter::new(pflags, size) })

@@ -19,7 +19,6 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 libc = "0.2"
-nix = { version = "0.31", features = ["signal", "process", "user", "feature", "hostname", "fs", "term", "ioctl"] }
 oauth2 = { version = "5", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "http2"] }
@@ -36,7 +35,14 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 toml_edit = "0.25.21"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["signal", "process", "user", "feature", "hostname", "fs", "term", "ioctl"] }
 viahost = { git = "https://github.com/oshinop/viahost", rev = "92fe28a5a357452e44a30fb30d9bc9fc4f2def0c" }
+
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

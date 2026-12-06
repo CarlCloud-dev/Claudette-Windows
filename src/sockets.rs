@@ -5,7 +5,16 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use crate::platform::LocalListener as UnixListener;
+#[cfg(unix)]
+use crate::platform::LocalStream as UnixStream;
+#[cfg(windows)]
+type UnixStream = tokio::io::DuplexStream;
+
+#[cfg(unix)]
+pub type BrowserOpener = viahost::Opener;
+#[cfg(windows)]
+pub struct BrowserOpener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -44,6 +53,7 @@ impl tokio::io::AsyncWrite for Served {
     }
 }
 
+#[cfg(unix)]
 fn serve_apart(conn: UnixStream, handler: impl russh_sftp::server::Handler + Send + 'static) {
     let Ok(conn) = conn.into_std() else { return };
     std::thread::spawn(move || {
@@ -54,6 +64,15 @@ fn serve_apart(conn: UnixStream, handler: impl russh_sftp::server::Handler + Sen
             russh_sftp::server::run(Served { conn, _done: done }, handler).await;
             let _ = ended.await;
         });
+    });
+}
+
+#[cfg(windows)]
+fn serve_apart(conn: UnixStream, handler: impl russh_sftp::server::Handler + Send + 'static) {
+    tokio::spawn(async move {
+        let (done, ended) = tokio::sync::oneshot::channel();
+        russh_sftp::server::run(Served { conn, _done: done }, handler).await;
+        let _ = ended.await;
     });
 }
 
@@ -106,7 +125,7 @@ pub fn run_dir() -> Option<&'static PathBuf> {
 impl SocketHub {
     pub fn new() -> anyhow::Result<SocketHub> {
         let root = crate::config::runtime_dir()?;
-        let dir = nix::unistd::mkdtemp(&root.join(format!("claudette-{}-XXXXXX", std::process::id())))?;
+        let dir = crate::platform::make_run_directory(&root)?;
         let _ = RUN_DIR.set(dir.clone());
         Ok(SocketHub { dir, count: AtomicUsize::new(0), stop: CancellationToken::new() })
     }
@@ -210,6 +229,7 @@ impl SocketHub {
         Ok(Some(forwards.add(&path)))
     }
 
+    #[cfg(unix)]
     pub fn serve_store(&self, forwards: &mut Forwards, stage: Arc<crate::mount::store::Stage>) -> anyhow::Result<String> {
         let (path, listener) = self.listen()?;
         self.spawn(async move {
@@ -321,13 +341,13 @@ impl SocketHub {
         Ok(path)
     }
 
-    pub fn serve_desktop(&self, forwards: &mut Forwards, opener: Option<Arc<viahost::Opener>>) -> anyhow::Result<String> {
+    pub fn serve_desktop(&self, forwards: &mut Forwards, opener: Option<Arc<BrowserOpener>>) -> anyhow::Result<String> {
         let (path, listener) = self.listen()?;
         self.spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
                 let opener = opener.clone();
                 tokio::spawn(async move {
-                    let (read, mut write) = conn.into_split();
+                    let (read, mut write) = tokio::io::split(conn);
                     let mut read = BufReader::new(read);
                     let mut line = String::new();
                     if (&mut read).take(64 * 1024).read_line(&mut line).await.is_err() {
@@ -336,9 +356,15 @@ impl SocketHub {
                     let request = line.trim_end_matches('\n');
                     trace("desktop", request);
                     let reply = match request.split_once(' ').unwrap_or((request, "")) {
+                        #[cfg(unix)]
                         ("open", request) => match opener.as_deref() {
                             Some(opener) => opener.serve(request).await.map(|()| Vec::new()),
                             None => Err("claudette isn't set to open links on this machine".into()),
+                        },
+                        #[cfg(windows)]
+                        ("open", _) => {
+                            let _ = &opener;
+                            Err("Remote browser link handling is unavailable in this Windows build.".into())
                         },
                         ("copy", "") => {
                             let mut data = Vec::new();
@@ -406,7 +432,7 @@ impl SocketHub {
 }
 
 async fn serve_connection(conn: UnixStream, name: String, endpoint: Endpoint, tx: mpsc::UnboundedSender<String>, mut rx: mpsc::UnboundedReceiver<String>) {
-    let (read, mut write) = conn.into_split();
+    let (read, mut write) = tokio::io::split(conn);
     let writer = async move {
         while let Some(line) = rx.recv().await {
             if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {

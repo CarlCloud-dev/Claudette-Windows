@@ -45,6 +45,8 @@ one. Your files, builds and git stay on the local machine, and the remote machin
 
 ## Set up
 
+This branch includes a [native Windows client](docs/windows-native.md) for a Linux Claude Code host.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oshinop/claudette/main/scripts/install.sh | CLAUDETTE_HOST=mini sh
 claudette +doctor                               # checks ssh and the remote machine
