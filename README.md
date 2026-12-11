@@ -46,6 +46,9 @@ one. Your files, builds and git stay on the local machine, and the remote machin
 ## Set up
 
 This branch includes a [native Windows client](docs/windows-native.md) for a Linux Claude Code host.
+For subscription usage, see the [Paseo plugin](https://github.com/CarlCloud-dev/Paseo-Plugins/tree/7894b7a141174d8ccbbf07ec33dca6a499c1dd6c/claudette-usage)
+and the [Orca 1.4.304 integration](https://github.com/CarlCloud-dev/Orca-Plugins/tree/7241f0f65c48b7a89cb048d0906b21d96fe3e63c/Claudette).
+The [legacy Orca adapter](integrations/orca-usage/) targets 1.4.301 only.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oshinop/claudette/main/scripts/install.sh | CLAUDETTE_HOST=mini sh

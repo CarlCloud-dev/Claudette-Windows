@@ -33,6 +33,10 @@
 <a id="set-up"></a>
 ## 安装配置
 
+本分支提供连接 Linux 远程机器的 [Windows 原生客户端](docs/windows-native.md)。
+订阅额度接入见 [Paseo 插件](https://github.com/CarlCloud-dev/Paseo-Plugins/tree/7894b7a141174d8ccbbf07ec33dca6a499c1dd6c/claudette-usage)和 [Orca 1.4.304 原生适配](https://github.com/CarlCloud-dev/Orca-Plugins/tree/7241f0f65c48b7a89cb048d0906b21d96fe3e63c/Claudette)。
+本仓库中的 [Orca 旧版适配](integrations/orca-usage/)仅适用于 1.4.301。
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oshinop/claudette/main/scripts/install.sh | CLAUDETTE_HOST=mini sh
 claudette +doctor                               # 检查 ssh 和远程机器

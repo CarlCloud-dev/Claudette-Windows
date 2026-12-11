@@ -538,11 +538,23 @@ impl Callbacks {
             _ => None,
         };
         let outcome = async {
+            #[cfg(windows)]
+            let command_path = Path::new(command);
             let mut process = match args {
                 Some(args) => {
                     let mut c = Command::new(place(command));
                     c.args(args.iter().map(|a| place(a)));
                     c
+                }
+                #[cfg(windows)]
+                None if callback.kind == Kind::Display
+                    && command_path.is_absolute()
+                    && command_path.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                    })
+                    && command_path.is_file() =>
+                {
+                    Command::new(command_path)
                 }
                 None => {
                     let mut c = Command::new("sh");
