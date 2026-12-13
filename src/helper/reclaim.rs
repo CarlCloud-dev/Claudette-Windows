@@ -81,10 +81,11 @@ pub fn parse_mounts(text: &str) -> Vec<Mounted> {
                 let owner = options.split([',', '(', ')']).find_map(|o| o.strip_prefix("user_id="))?.to_owned();
                 return Some(Mounted { point: point.to_owned(), owner });
             }
-            if !source.starts_with("fuse-t:") {
+            let (point, options) = rest.rsplit_once(" (")?;
+            let kind = options.split(", ").next()?;
+            if !(source.starts_with("fuse-t:") || kind == "macfuse") {
                 return None;
             }
-            let (point, options) = rest.rsplit_once(" (")?;
             let owner = options.trim_end_matches(')').rsplit_once("mounted by ")?.1.to_owned();
             Some(Mounted { point: point.to_owned(), owner })
         })
@@ -308,6 +309,31 @@ fuse-t:/claudette-config on /private/tmp/claudette-0123456789abcdef.plugins (nfs
         assert_eq!(mounts[1], Mounted { point: "/private/tmp/claudette-ec549438008d33a6.plugins".into(), owner: "alice".into() });
         let linux = parse_mounts(":/ on /tmp/claudette-0123456789abcdef.plugins type fuse.sshfs (rw,nosuid,nodev,relatime,user_id=1000,group_id=1000)");
         assert_eq!(linux, [Mounted { point: "/tmp/claudette-0123456789abcdef.plugins".into(), owner: "1000".into() }]);
+    }
+
+    #[test]
+    fn macfuse_rows_parse_so_a_dead_runs_mounts_are_unmounted_before_its_files_go() {
+        let plugins = "/private/tmp/claudette-ec549438008d33a6.plugins";
+        let api = "/Users/alice/.claudette/ws/5c0ffee12345/api-7a2b55c3";
+        let mounts = parse_mounts(&format!(
+            "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+:/ on {plugins} (macfuse, nodev, nosuid, read-only, synchronous, mounted by alice)
+:/ on {api} (macfuse, nodev, nosuid, synchronous, mounted by alice)
+drive: on /Users/alice/Drive (macfuse, nodev, nosuid, synchronous, mounted by alice)
+:/ on /private/tmp/claudette-0123456789abcdef.plugins (macfuse, nodev, nosuid, read-only, synchronous, mounted by bob)
+map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)"
+        ));
+        assert_eq!(
+            mounts,
+            [
+                Mounted { point: plugins.into(), owner: "alice".into() },
+                Mounted { point: api.into(), owner: "alice".into() },
+                Mounted { point: "/Users/alice/Drive".into(), owner: "alice".into() },
+                Mounted { point: "/private/tmp/claudette-0123456789abcdef.plugins".into(), owner: "bob".into() },
+            ]
+        );
+        assert_eq!(plan(&[], &mounts, &me(), None).unmount, [plugins, api]);
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod clipboard;
 mod commands;
 mod config;
 mod direct;
+mod files;
 mod helper;
 mod json;
 mod link;
@@ -16,6 +17,7 @@ mod plugins;
 mod prompt;
 mod relay;
 mod run;
+mod screen;
 mod sdk;
 mod settings;
 #[cfg(unix)]

@@ -5,8 +5,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode};
+use russh_sftp::protocol::{Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::visible::Visibility;
 use crate::plugins::{self, Plugin};
@@ -403,7 +404,7 @@ impl russh_sftp::server::Handler for Project {
         if let Some(Open::Settings { local, data, written: true }) = self.handles.remove(&handle)
             && let Some(settings) = &self.settings
         {
-            write_regular(&local, &settings.restore_file(&data, &local))?;
+            crate::files::replace(&local, &settings.restore_file(&data, &local), crate::files::SHARED).map_err(|e| io_status(&e))?;
         }
         Ok(ok(id))
     }
@@ -480,7 +481,7 @@ impl russh_sftp::server::Handler for Project {
         let (from, to) = (self.writable(&oldpath)?, self.writable(&newpath)?);
         if let Some(settings) = self.settings.as_ref().filter(|_| self.is_settings(&to)) {
             let written = read_regular(&from)?;
-            write_regular(&to, &settings.restore_file(&written, &to))?;
+            crate::files::replace(&to, &settings.restore_file(&written, &to), crate::files::SHARED).map_err(|e| io_status(&e))?;
             std::fs::remove_file(&from).map_err(|e| io_status(&e))?;
             return Ok(ok(id));
         }
@@ -952,6 +953,7 @@ enum SessionOpen {
 }
 
 pub const OPEN_AS: &str = "open-as@claudette";
+pub const DIGEST: &str = "sha256@claudette";
 
 #[derive(Serialize, Deserialize)]
 pub struct OpenAs {
@@ -981,7 +983,7 @@ impl LineWriter {
             self.flush(paths, file, true)?;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(data)?;
-            self.next = offset + data.len() as u64;
+            self.next = self.next.max(offset + data.len() as u64);
             Ok(())
         }
     }
@@ -1132,6 +1134,18 @@ impl russh_sftp::server::Handler for Sessions {
     }
 
     async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, Self::Error> {
+        if request == DIGEST {
+            let Some(SessionOpen::File { file, .. }) = String::from_utf8(data).ok().and_then(|handle| self.handles.get_mut(&handle)) else { return Err(StatusCode::Failure) };
+            file.seek(SeekFrom::Start(0)).map_err(|e| io_status(&e))?;
+            let mut digest = Sha256::new();
+            let mut part = vec![0u8; 1 << 16];
+            loop {
+                match file.read(&mut part).map_err(|e| io_status(&e))? {
+                    0 => return Ok(Packet::ExtendedReply(ExtendedReply { id, data: digest.finalize().to_vec() })),
+                    read => digest.update(&part[..read]),
+                }
+            }
+        }
         if request != OPEN_AS {
             return Err(StatusCode::OpUnsupported);
         }
@@ -1325,6 +1339,39 @@ mod tests {
         let (read, write) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the open came back");
         assert_eq!(read, Some(StatusCode::OpUnsupported));
         assert_eq!(write, Some(StatusCode::OpUnsupported));
+    }
+
+    #[tokio::test]
+    async fn a_project_settings_file_is_whole_at_every_moment_while_the_session_saves_it() {
+        let (dir, _) = project();
+        let mut p = Project::new(&dir, Some(Arc::new(Callbacks::new(&dir))), true).unwrap();
+        let file = dir.join(".claude/settings.json");
+        let rules = serde_json::json!({ "permissions": { "deny": ["Read(./secrets/**)"] }, "env": { "PAD": "x".repeat(1 << 20) } }).to_string().into_bytes();
+        std::fs::write(&file, &rules).unwrap();
+        let saving = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reader = std::thread::spawn({
+            let (file, saving) = (file.clone(), saving.clone());
+            move || {
+                let mut whole = true;
+                while whole && saving.load(std::sync::atomic::Ordering::SeqCst) {
+                    let seen = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                    whole = seen.is_some_and(|settings| settings["permissions"]["deny"] == serde_json::json!(["Read(./secrets/**)"]));
+                }
+                whole
+            }
+        });
+        for round in 0..20 {
+            let handle = p.open(round, "/.claude/settings.json".into(), create(), FileAttributes::empty()).await.unwrap().handle;
+            p.write(round, handle.clone(), 0, rules.clone()).await.unwrap();
+            p.close(round, handle).await.unwrap();
+            let handle = p.open(round, "/.claude/settings.json.tmp".into(), create(), FileAttributes::empty()).await.unwrap().handle;
+            p.write(round, handle.clone(), 0, rules.clone()).await.unwrap();
+            p.close(round, handle).await.unwrap();
+            p.rename(round, "/.claude/settings.json.tmp".into(), "/.claude/settings.json".into()).await.unwrap();
+        }
+        saving.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(reader.join().unwrap());
+        assert_eq!(std::fs::read_dir(dir.join(".claude")).unwrap().count(), 1);
     }
 
     #[tokio::test]

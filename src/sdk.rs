@@ -70,13 +70,13 @@ pub async fn session(config: &Config, argv: &[String], cwd: &Path) -> anyhow::Re
 
     let host_done = CancellationToken::new();
     let writer = tokio::spawn({
-        let (host_done, tunnel) = (host_done.clone(), tunnel.clone());
+        let (host_done, tunnel, relay) = (host_done.clone(), tunnel.clone(), relay.clone());
         async move {
             loop {
                 let line = tokio::select! {
                     biased;
                     line = claude_lines.recv() => line,
-                    _ = host_done.cancelled() => None,
+                    _ = async { host_done.cancelled().await; relay.turn_over().await } => None,
                 };
                 let Some(line) = line else { break };
                 tunnel.write(format!("{line}\n").into_bytes()).await;
@@ -128,7 +128,12 @@ pub async fn session(config: &Config, argv: &[String], cwd: &Path) -> anyhow::Re
                 None => break tunnel.wait().await,
             },
             code = tunnel.wait() => break code,
-            _ = signals.next() => tunnel.signal(crate::platform::TERMINATE).await,
+            signal = signals.next() => {
+                if !tunnel.connected() {
+                    break Ok(128 + signal);
+                }
+                tunnel.signal(crate::platform::TERMINATE).await;
+            }
         }
     };
     while let Ok((chan, Some(bytes))) = output.try_recv() {

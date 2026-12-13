@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use crate::config::{Config, is_ssh_binary};
 use crate::link::{Frame, GONE, Link, MISSING, PROTOCOL, READY, STDIO, Start, read_frame};
 use crate::log::{trace, warn};
+use crate::screen::{Modes, has_suspend_key, without_interrupts};
 use crate::ssh::shell_quote;
 
 pub use crate::sockets::RunFile;
@@ -256,6 +257,10 @@ impl Tunnel {
         self.link.send(&Frame::Signal(signal)).await;
     }
 
+    pub fn connected(&self) -> bool {
+        self.link.attached()
+    }
+
     pub async fn wait(&self) -> anyhow::Result<i32> {
         let mut exit = self.exit.clone();
         let result = exit.wait_for(Option::is_some).await.map_err(|_| anyhow::anyhow!("the connection to the session ended"))?.clone();
@@ -274,8 +279,9 @@ impl Tunnel {
     }
 
     pub async fn attach_stdio(&self, mut output: Output, tty: bool) -> anyhow::Result<i32> {
+        use tokio::time::Instant;
         let _held = tty.then(crate::log::hold_warnings);
-        let _raw = tty.then(RawMode::enter).flatten();
+        let mut raw = tty.then(RawMode::enter).flatten();
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         std::thread::spawn(move || {
             use std::io::Read;
@@ -283,6 +289,7 @@ impl Tunnel {
             let mut buf = [0u8; 8192];
             loop {
                 match stdin.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Ok(0) | Err(_) => {
                         let _ = in_tx.send(None);
                         break;
@@ -297,17 +304,44 @@ impl Tunnel {
         });
         let mut signals = crate::platform::Signals::new()?;
         let mut resize = tokio::time::interval(Duration::from_millis(200));
-        let mut last_size = terminal_size();
+        let mut last_size = None;
         let mut stdin_open = true;
-        let code = loop {
+        let mut modes = Modes::default();
+        let mut interrupts_while_away = 0;
+        let (mut suspend_expected_until, mut suspend_at): (Option<Instant>, Option<Instant>) = (None, None);
+        let result = loop {
             tokio::select! {
                 item = output.recv() => match item {
-                    Some((chan, Some(bytes))) => write_out(chan, &bytes),
+                    Some((chan, Some(bytes))) => {
+                        write_out(chan, &bytes);
+                        if tty && chan == STDIO {
+                            modes.follow(&bytes);
+                            if suspend_expected_until.is_some_and(|until| Instant::now() < until) && modes.plain() {
+                                (suspend_expected_until, suspend_at) = (None, Some(Instant::now() + SUSPEND_SETTLE));
+                            }
+                        }
+                    }
                     Some((_, None)) => {}
-                    None => break self.wait().await?,
+                    None => break self.wait().await,
                 },
                 input = in_rx.recv(), if stdin_open => match input {
-                    Some(Some(bytes)) => self.write(bytes).await,
+                    Some(Some(bytes)) if tty && !self.connected() => {
+                        let (kept, interrupts) = without_interrupts(&bytes);
+                        interrupts_while_away += interrupts;
+                        if interrupts_while_away >= INTERRUPTS_TO_LEAVE_WHILE_AWAY {
+                            break Ok(128 + crate::platform::INTERRUPT);
+                        }
+                        if !kept.is_empty() {
+                            self.write(kept).await;
+                        }
+                    }
+                    Some(Some(bytes)) => {
+                        interrupts_while_away = 0;
+                        if cfg!(unix) && tty && !modes.plain() && has_suspend_key(&bytes) {
+                            suspend_expected_until = Some(Instant::now() + SUSPEND_WATCH);
+                        }
+                        self.write(bytes).await;
+                    }
                     _ => {
                         stdin_open = false;
                         if !tty {
@@ -315,22 +349,52 @@ impl Tunnel {
                         }
                     }
                 },
+                _ = tokio::time::sleep_until(suspend_at.unwrap_or_else(Instant::now)), if suspend_at.is_some() => {
+                    suspend_at = None;
+                    if modes.plain() {
+                        drop(raw.take());
+                        #[cfg(unix)]
+                        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(0), nix::sys::signal::Signal::SIGTSTP);
+                        raw = RawMode::enter();
+                        self.link.send(&Frame::Continue).await;
+                        if let Some((rows, cols)) = terminal_size() {
+                            self.resize(rows, cols).await;
+                        }
+                    }
+                }
                 _ = resize.tick(), if tty => {
                     if let Some((rows, cols)) = terminal_size().filter(|size| Some(*size) != last_size) {
                         last_size = Some((rows, cols));
                         self.resize(rows, cols).await;
                     }
                 }
-                signal = signals.next() => self.signal(signal).await,
-                code = self.wait() => break code?,
+                signal = signals.next() => {
+                    if !self.connected() {
+                        break Ok(128 + signal);
+                    }
+                    self.signal(signal).await;
+                }
+                code = self.wait() => break code,
             }
         };
         while let Ok((chan, Some(bytes))) = output.try_recv() {
             write_out(chan, &bytes);
+            if tty && chan == STDIO {
+                modes.follow(&bytes);
+            }
         }
-        Ok(code)
+        if tty && !modes.plain() {
+            write_out(STDIO, &[modes.restore().as_slice(), LEAVE_THE_INTERFACE].concat());
+        }
+        drop(raw);
+        result
     }
 }
+
+const LEAVE_THE_INTERFACE: &[u8] = b"\x1b[0m\r\n\x1b[J";
+const INTERRUPTS_TO_LEAVE_WHILE_AWAY: usize = 2;
+const SUSPEND_WATCH: Duration = Duration::from_secs(3);
+const SUSPEND_SETTLE: Duration = Duration::from_millis(150);
 
 fn write_out(chan: u32, bytes: &[u8]) {
     use std::io::Write;
@@ -394,7 +458,16 @@ impl Connection {
         loop {
             let argv = bridge_argv(config, &connect_script(builds, run, first), !first);
             trace("spawn", &json!({ "bridge": argv }).to_string());
-            let mut child = Command::new(&argv[0]).args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            let may_ask_on_the_terminal = first && crate::run::is_tty();
+            if !may_ask_on_the_terminal {
+                #[cfg(unix)]
+                command.process_group(0);
+                #[cfg(windows)]
+                command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+            }
+            let mut child = command.spawn()?;
             let errors = child.stderr.take().map(|stderr| {
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stderr).lines();
@@ -614,6 +687,22 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
         let line = String::from_utf8(out.stdout).unwrap();
         assert_eq!(line.trim().strip_prefix(MISSING).map(str::trim), Some(platform()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reconnecting_ssh_is_outside_the_process_group_an_interrupt_reaches() {
+        let dir = std::env::temp_dir().join(format!("ct-tunnel-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello"), Frame::Hello(json!({ "protocol": PROTOCOL, "received": 0 })).encode(0)).unwrap();
+        let script = dir.join("ssh.sh");
+        std::fs::write(&script, format!("cd \"$(dirname \"$0\")\" && ps -o pgid= -p $$ > group\nprintf '{READY}\\n'\ncat hello\nexec sleep 60\n")).unwrap();
+        let config = crate::ssh::tests::config("claude", &["/bin/sh", &script.to_string_lossy()]);
+        let connection = Connection::open(&config, &[], "00000000000000ab", false, &Link::default()).await.unwrap();
+        let group: u32 = std::fs::read_to_string(dir.join("group")).unwrap().trim().parse().unwrap();
+        assert_eq!(Some(group), connection.child.id());
+        assert_ne!(group, nix::unistd::getpgrp().as_raw() as u32);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

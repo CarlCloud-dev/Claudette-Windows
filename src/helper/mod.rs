@@ -15,8 +15,14 @@ pub mod near;
 pub mod reclaim;
 
 #[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use nix::fcntl::{Flock, FlockArg};
+#[cfg(unix)]
+use nix::sys::signal::{SigHandler, Signal};
 use serde_json::{Map, Value, json};
 
 #[cfg(unix)]
@@ -63,6 +69,14 @@ pub fn main(args: &[String]) -> i32 {
         (Some("config"), _) => runtime.block_on(config::serve(&args[1..])),
         (Some("probe"), None) => runtime.block_on(probe()),
         (Some("prune"), None) => builds::prune(),
+        (Some("run"), Some(_)) => outlive(&args[1..]),
+        (Some("claim"), None) => match std::io::stdin().as_fd().try_clone_to_owned().ok().and_then(claim) {
+            Some(held_by_the_caller) => {
+                std::mem::forget(held_by_the_caller);
+                0
+            }
+            None => 1,
+        },
         (Some("open"), Some(socket)) if args.len() <= 3 && !args.get(2).is_some_and(|url| url.contains('\n')) => {
             runtime.block_on(viahost::gate::open(std::path::Path::new(socket), args.get(2).map(String::as_str), "claudette"))
         }
@@ -82,6 +96,49 @@ fn forget_ssh_session() {
     for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|n| n.starts_with("SSH_"))) {
         unsafe { std::env::remove_var(name) };
     }
+}
+
+#[cfg(unix)]
+fn claim(folder: OwnedFd) -> Option<Flock<OwnedFd>> {
+    Flock::lock(folder, FlockArg::LockExclusiveNonblock).ok()
+}
+
+pub fn outlive_prefix() -> String {
+    format!("${{{HELPER_ENV}:+\"${HELPER_ENV}\" __helper run}}")
+}
+
+#[cfg(unix)]
+const ENDING_SIGNALS: [Signal; 4] = [Signal::SIGHUP, Signal::SIGINT, Signal::SIGQUIT, Signal::SIGTERM];
+
+#[cfg(unix)]
+fn outlive(command: &[String]) -> i32 {
+    for signal in ENDING_SIGNALS {
+        let _ = unsafe { nix::sys::signal::signal(signal, SigHandler::SigIgn) };
+    }
+    match status_of(command) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("claudette: could not start {}: {e}", command[0]);
+            127
+        }
+    }
+}
+
+#[cfg(unix)]
+fn status_of(command: &[String]) -> std::io::Result<i32> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut child = std::process::Command::new(&command[0]);
+    child.args(&command[1..]);
+    unsafe {
+        child.pre_exec(|| {
+            for signal in ENDING_SIGNALS {
+                nix::sys::signal::signal(signal, SigHandler::SigDfl).map_err(std::io::Error::from)?;
+            }
+            Ok(())
+        });
+    }
+    let status = child.status()?;
+    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
 #[cfg(unix)]
@@ -174,5 +231,25 @@ mod tests {
     fn run_ids_are_checked() {
         assert!(valid_run("0123456789abcdef"));
         assert!(!valid_run("../../etc/passwd"));
+    }
+
+    #[test]
+    fn a_folder_is_claimed_by_one_holder_until_it_lets_go() {
+        let dir = std::env::temp_dir().join(format!("ct-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || OwnedFd::from(std::fs::File::open(&dir).unwrap());
+        let first = claim(open()).expect("the first claim holds");
+        assert!(claim(open()).is_none());
+        drop(first);
+        assert!(claim(open()).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_command_ended_by_a_signal_comes_back_as_an_exit_status() {
+        let sh = |script: &str| status_of(&["sh".into(), "-c".into(), script.into()]).unwrap();
+        assert_eq!(sh("exit 7"), 7);
+        assert_eq!(sh("kill -TERM $$"), 143);
+        assert_eq!(sh("kill -HUP $$"), 129);
     }
 }

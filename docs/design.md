@@ -146,6 +146,10 @@ When the connection drops (this machine sleeps, the network changes, ssh dies), 
 - The holder keeps a session whose claudette never comes back for `detach_timeout` (12 hours
   by default), then stops claude and cleans up. A new claudette cannot take over a waiting session:
   if this machine's process is gone, the session is too.
+- While the connection is down, pressing Ctrl-C twice in a terminal session, or sending claudette
+  SIGINT, SIGTERM or SIGHUP, ends claudette on this machine at once. The holder then keeps the
+  session as above. A Ctrl-C pressed during the outage is not passed on after a reconnect; other
+  keys are.
 
 The helper runs outside the sandbox; claude and everything it starts stay inside it.
 
@@ -177,14 +181,15 @@ order, on a handle the near end chose. So once the near end has a transcript's c
 waits on this machine to open it, and a hook here that reads the transcript finds what claude wrote
 before running it.
 
-This machine's answers are only checked. A write it refuses fails claude's next write or close of
-that file, and an open to write that it refuses drops the copy, so this machine serves that
-transcript again. The notice goes to stderr at once or, on a terminal, at the end of the session,
-since claude's interface owns the terminal until then. While this machine is away, the near end
-keeps answering writes until 16 MB are waiting to leave; then claude's next requests wait too. At
-the end the session waits until this machine has confirmed the last write. A transcript being
-resumed (`--resume <id>`, or the latest with `--continue`) comes whole with the warm start, up to
-8 MB.
+This machine's answers are only checked. A write, or an open to write, that it refuses fails
+claude's next write or close of that file and drops the copy, so this machine serves that
+transcript again. An open to read that it refuses fails the reads on that handle; the copy goes then
+if no other handle is on it, and otherwise once those are closed. The notice goes to stderr at once
+or, on a terminal, at the end of the session, since claude's interface owns the terminal until then.
+While this machine is away, the near end keeps answering writes until 16 MB are waiting to leave;
+then claude's next requests wait too. At the end the session waits until this machine has confirmed
+the last write. A transcript being resumed (`--resume <id>`, or the latest with `--continue`) comes
+whole with the warm start, up to 8 MB.
 
 Any other transcript claude reads from its start is fetched whole, up to 64 MB, once claude has read
 its first 512 KB. The near end reads it through the handle claude opened, 256 KB at a time with four
@@ -192,16 +197,16 @@ reads on the way, and answers that handle from what it fetched until claude clos
 requests go on meanwhile. One transcript is fetched at a time; claude closing the handle, or an open
 that needs a fetch of its own, ends the fetch, and the reads it held go to this machine. For 10
 seconds the fetched bytes also answer new opens to read that transcript, unless a request changed it
-or claude's reading of another transcript started a fetch in between.
+since claude opened it or claude's reading of another transcript started a fetch in between.
 
 When claude opens a transcript to write and the near end has no copy of it, the open waits while the
-near end asks this machine for the file's size and modification time. If the bytes fetched in the
-last 10 seconds have that size and time, they become the copy, up to the 64 MB they can be.
-Otherwise a transcript of up to 8 MB is fetched then. Of a larger one opened to append, only the
-last megabyte is kept: appends and reads of the end are answered on the remote machine, reads of
-what comes before go to this machine, and every write is still sent behind. A larger one opened to
-write without appending is written through, a round trip per write. A copy stays in the near end's
-memory until the session ends.
+near end asks this machine for the file's size and, when it fetched the transcript in the last 10
+seconds, for a SHA-256 of its content. If the fetched bytes have that hash, they become the copy, up
+to the 64 MB they can be. Otherwise a transcript of up to 8 MB is fetched then. Of a larger one
+opened to append, only the last megabyte is kept: appends and reads of the end are answered on the
+remote machine, reads of what comes before go to this machine, and every write is still sent
+behind. A larger one opened to write without appending is written through, a round trip per write.
+A copy stays in the near end's memory until the session ends.
 
 A host with its own session store (`--session-mirror`) still gets claude's mirror frames, with the
 paths its store expects.
@@ -480,6 +485,7 @@ sequenceDiagram
 The remote claude runs with its built-in file and shell tools turned off. claudette offers local
 versions with the same names and inputs as an MCP server called `cc`, which it serves itself over the
 control channel. The server's handshake goes out with `initialize`, so claude does not wait for it.
+A host that sends no `initialize` before its first message gets claudette's own in its place.
 
 The host never sees the `mcp__cc__` names or the remote folder. Tool calls show up as `Read`, `Edit`
 and `Bash` with local paths, and permission requests reach the host under the same names. In
