@@ -46,15 +46,25 @@ impl LocalTools {
     }
 
     pub async fn handle(&self, message: &Object, cancel: &CancellationToken) -> Option<Value> {
+        self.handle_with_output(message, cancel).await.map(|(reply, _)| reply)
+    }
+
+    pub async fn handle_with_output(&self, message: &Object, cancel: &CancellationToken) -> Option<(Value, Option<Value>)> {
         let id = rpc_id(message)?;
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-        Some(match method {
+        let mut output = None;
+        let reply = match method {
             "initialize" => rpc_result(id, self.initialize_result(negotiated_version(message.get("params")))),
             "ping" => rpc_result(id, json!({})),
             "tools/list" => rpc_result(id, self.tools_list_result()),
-            "tools/call" => rpc_result(id, self.call(message.get("params"), cancel).await.to_json()),
+            "tools/call" => {
+                let mut result = self.call(message.get("params"), cancel).await;
+                output = result.output.take();
+                rpc_result(id, result.to_json())
+            }
             other => rpc_error(id, METHOD_NOT_FOUND, &format!("claudette's local tools have no method {other}")),
-        })
+        };
+        Some((reply, output))
     }
 
     async fn call(&self, params: Option<&Value>, cancel: &CancellationToken) -> ToolResult {

@@ -84,6 +84,13 @@ what it already knows:
   listing also answers that a name is not there. sshfs's own cache is off under the near end. A
   change made through the mount drops what it touches. A change made on this machine shows within
   those 10 s.
+- **Revalidation of read-only mounts.** After 10 s, the next lookup, directory open or file open
+  on the user content or plugin mount requests a new bounded snapshot for that mount. The remote
+  machine sends up to 4,096 SHA-256 digests covering each path and its cached bytes. The local
+  machine sends fresh listings and attributes and omits matching file bodies. The remote machine
+  checks each reference before replacing the cache. Unsupported requests, invalid references or
+  responses over 3 MiB fall back to ordinary SFTP reads. Project and session mounts do not use this
+  extension.
 - **Write-behind** for transcripts (see [Sessions](#sessions)).
 
 Anything else goes to this machine.
@@ -464,6 +471,14 @@ changing only the values whose answers changed and keeping their comments.
 The Agent SDK talks to `claude` over stdin and stdout using the stream-json control protocol.
 claudette takes the place of that program. It starts the real `claude` on the remote machine with
 `ssh -T` and rewrites the messages in both directions.
+
+For Read, Write, Edit, Glob, Grep, NotebookEdit and foreground Bash (PowerShell on Windows),
+the local machine attaches structured output to the SDK's `tool_use_result` and to requested
+mirror entries (`toolUseResult`). It matches the tool use ID, or a single pending call with
+the same tool and input if the ID is absent. Only the normal MCP reply travels back to the
+remote machine. A failed command reports its exit code first. The local machine limits
+original file snapshots and diff inputs to 1 MiB per file and omits notebook edit details
+above that limit.
 
 ```mermaid
 sequenceDiagram

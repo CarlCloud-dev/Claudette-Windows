@@ -74,6 +74,7 @@ fn search(dir: &Path, pattern: &str, cancel: &CancellationToken) -> Result<Vec<(
 }
 
 pub async fn run(input: &Object, ws: &Workspace, cancel: &CancellationToken) -> ToolOutcome {
+    let started = std::time::Instant::now();
     let pattern = str_arg(input, "pattern")?;
     let (dir, pattern) = match split_absolute(pattern) {
         Some((base, rest)) => (base, rest),
@@ -94,16 +95,17 @@ pub async fn run(input: &Object, ws: &Workspace, cancel: &CancellationToken) -> 
         Ok(found) => found,
         Err(message) => return Ok(ToolResult::fail(message)),
     };
-    if found.is_empty() {
-        return Ok(ToolResult::ok("No files found"));
-    }
     found.sort_by(|a, b| b.1.cmp(&a.1));
     let truncated = found.len() > MAX_RESULTS;
-    let mut shown: Vec<String> = found.into_iter().take(MAX_RESULTS).map(|(p, _)| p.display().to_string()).collect();
+    let filenames: Vec<String> = found.into_iter().take(MAX_RESULTS).map(|(p, _)| p.display().to_string()).collect();
+    let mut shown = if filenames.is_empty() { "No files found".into() } else { filenames.join("\n") };
     if truncated {
-        shown.push("(Results are truncated. Consider using a more specific path or pattern.)".into());
+        shown.push_str("\n(Results are truncated. Consider using a more specific path or pattern.)");
     }
-    Ok(ToolResult::ok(shown.join("\n")))
+    Ok(ToolResult::ok(shown).with_output(json!({
+        "durationMs": started.elapsed().as_millis() as u64, "numFiles": filenames.len(),
+        "filenames": filenames, "truncated": truncated
+    })))
 }
 
 #[cfg(test)]

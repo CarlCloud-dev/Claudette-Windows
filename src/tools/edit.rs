@@ -47,6 +47,14 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
         return Ok(ToolResult::fail("No changes to make: old_string and new_string are exactly the same."));
     }
     let shown = path.display();
+    let success = |summary: String, before: &str, after: &str| {
+        let original = (before.len() <= super::MAX_DIFF_BYTES && !ws.rules.read_denied(&path)).then_some(before);
+        ToolResult::ok(summary).with_output(json!({
+            "filePath": path, "oldString": old, "newString": new, "replaceAll": replace_all,
+            "originalFile": original, "userModified": false,
+            "structuredPatch": original.map(|text| super::patch(text, after)).unwrap_or_default()
+        })).with_nested_memory(ws, &path)
+    };
     match std::fs::metadata(&path) {
         Ok(meta) if meta.is_dir() => return Ok(ToolResult::fail(format!("EISDIR: {shown} is a directory"))),
         Err(_) => {
@@ -56,7 +64,7 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
             if let Err(fail) = write(&path, new, ws) {
                 return Ok(fail);
             }
-            return Ok(ToolResult::ok(format!("File created successfully at: {shown}")).with_nested_memory(ws, &path));
+            return Ok(success(format!("File created successfully at: {shown}"), "", new));
         }
         Ok(_) => {}
     }
@@ -74,7 +82,7 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
         if let Err(fail) = write(&path, new, ws) {
             return Ok(fail);
         }
-        return Ok(ToolResult::ok(format!("The file {shown} has been updated successfully.")).with_nested_memory(ws, &path));
+        return Ok(success(format!("The file {shown} has been updated successfully."), &content, new));
     }
     let count = content.matches(old).count();
     if count == 0 {
@@ -101,7 +109,7 @@ To replace only one occurrence, please provide more context to uniquely identify
     } else {
         "Here's the result of running `cat -n` on a snippet of the edited file:".to_owned()
     };
-    Ok(ToolResult::ok(format!("The file {shown} has been updated. {summary}\n{}", numbered(&lines[from - 1..to], from))).with_nested_memory(ws, &path))
+    Ok(success(format!("The file {shown} has been updated. {summary}\n{}", numbered(&lines[from - 1..to], from)), &content, &updated))
 }
 
 #[cfg(test)]

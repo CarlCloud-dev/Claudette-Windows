@@ -108,7 +108,7 @@ async fn run_foreground(script: &str, timeout: u64, ws: &Workspace, cancel: &Can
         Err(e) => return ToolResult::fail(format!("Could not create a scratch directory: {e}")),
     };
     let pwd_file = scratch.join(format!("pwd-{}", COMMANDS.fetch_add(1, Ordering::Relaxed) + 1));
-    let wrapped = format!("exec 2>&1\ntrap 'pwd -P >| {}' EXIT\n{script}", shell_quote(&pwd_file.display().to_string()));
+    let wrapped = format!("trap 'pwd -P >| {}' EXIT\n{script}", shell_quote(&pwd_file.display().to_string()));
     let mut child = match command(&wrapped, ws).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(child) => child,
         Err(e) => return ToolResult::fail(format!("Could not run bash: {e}")),
@@ -118,8 +118,9 @@ async fn run_foreground(script: &str, timeout: u64, ws: &Workspace, cancel: &Can
         forget_ended_groups();
         GROUPS.lock().unwrap().insert(pid);
     }
-    let output = Arc::new(Mutex::new(Output::default()));
-    let readers = [collect(child.stdout.take().expect("piped"), output.clone()), collect(child.stderr.take().expect("piped"), output.clone())];
+    let stdout = Arc::new(Mutex::new(Output::default()));
+    let stderr = Arc::new(Mutex::new(Output::default()));
+    let readers = [collect(child.stdout.take().expect("piped"), stdout.clone()), collect(child.stderr.take().expect("piped"), stderr.clone())];
 
     let mut interrupted = false;
     let mut timed_out = false;
@@ -164,13 +165,17 @@ async fn run_foreground(script: &str, timeout: u64, ws: &Workspace, cancel: &Can
         Ok(status) => status,
         Err(e) => return ToolResult::fail(format!("Could not run bash: {e}")),
     };
-    let (mut text, omitted) = {
+    let decode = |output: &Mutex<Output>, limit| {
         let out = output.lock().unwrap();
         let decoded = String::from_utf8_lossy(&out.bytes);
-        let kept: String = decoded.chars().take(MAX_OUTPUT).collect();
+        let kept: String = decoded.chars().take(limit).collect();
         let dropped = decoded.chars().count() - kept.chars().count();
         (kept.trim_end().to_owned(), out.omitted + dropped)
     };
+    let (stdout, out_dropped) = decode(&stdout, MAX_OUTPUT);
+    let (stderr, err_dropped) = decode(&stderr, MAX_OUTPUT.saturating_sub(stdout.chars().count()));
+    let omitted = out_dropped + err_dropped;
+    let mut text = [stdout.as_str(), stderr.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     if omitted > 0 {
         text.push_str(&format!("\n\n... [{omitted} characters of output truncated] ..."));
     }
@@ -179,13 +184,14 @@ async fn run_foreground(script: &str, timeout: u64, ws: &Workspace, cancel: &Can
     } else if timed_out {
         Some(format!("Command timed out after {timeout}ms"))
     } else if !status.success() {
-        Some(format!("Exit code {}", status.code().map_or("unknown (killed by a signal)".to_owned(), |c| c.to_string())))
+        let code = status.code().map_or("unknown (killed by a signal)".to_owned(), |c| c.to_string());
+        return ToolResult::fail(format!("Exit code {code}\n{text}").trim_end());
     } else {
         None
     };
     match failure {
         Some(reason) => ToolResult::fail(format!("{text}\n{reason}").trim().to_owned()),
-        None => ToolResult::ok(text),
+        None => ToolResult::ok(text).with_output(json!({ "stdout": stdout, "stderr": stderr, "interrupted": false })),
     }
 }
 
@@ -239,10 +245,12 @@ mod tests {
         let (dir, ws) = workspace(&[("sub/x", "")]);
         let r = call(&ws, "Bash", json!({ "command": "cd sub && echo out && echo err >&2" })).await;
         assert_eq!(text(&r), "out\nerr");
+        assert_eq!(r.output, Some(json!({ "stdout": "out", "stderr": "err", "interrupted": false })));
         assert_eq!(text(&call(&ws, "Bash", json!({ "command": "pwd -P" })).await), dir.join("sub").display().to_string());
         let r = call(&ws, "Bash", json!({ "command": "echo partial; exit 3" })).await;
         assert!(r.is_error);
-        assert_eq!(text(&r), "partial\nExit code 3");
+        assert_eq!(text(&r), "Exit code 3\npartial");
+        assert!(r.output.is_none());
     }
 
     #[tokio::test]

@@ -116,10 +116,16 @@ async fn execute(script: &str, ws: &Workspace, cancel: &CancellationToken, timeo
     if status.is_none() { let _ = child.wait().await; }
     let out = stdout.await.map_err(io::Error::other)??;
     let err = stderr.await.map_err(io::Error::other)??;
-    let text = format!("{}{}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    let out = String::from_utf8_lossy(&out);
+    let err = String::from_utf8_lossy(&err);
+    let stdout = out.trim_end();
+    let stderr = err.trim_end();
+    let text = [stdout, stderr].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     Ok(match status {
-        Some(status) if status.success() => ToolResult::ok(text),
-        Some(status) => ToolResult::fail(format!("{text}\nPowerShell exit code {}", status.code().unwrap_or(1))),
+        Some(status) if status.success() => ToolResult::ok(text).with_output(json!({
+            "stdout": stdout, "stderr": stderr, "interrupted": false
+        })),
+        Some(status) => ToolResult::fail(format!("Exit code {}\n{text}", status.code().unwrap_or(1)).trim_end()),
         None if cancel.is_cancelled() => ToolResult::fail(format!("{text}\nCommand was interrupted")),
         None => ToolResult::fail(format!("{text}\nCommand timed out after {} ms", timeout.as_millis())),
     })

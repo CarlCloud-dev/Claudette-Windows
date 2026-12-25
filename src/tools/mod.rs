@@ -31,15 +31,21 @@ pub enum Content {
 pub struct ToolResult {
     pub content: Vec<Content>,
     pub is_error: bool,
+    pub output: Option<Value>,
 }
 
 impl ToolResult {
     pub fn ok(text: impl Into<String>) -> ToolResult {
-        ToolResult { content: vec![Content::Text(text.into())], is_error: false }
+        ToolResult { content: vec![Content::Text(text.into())], is_error: false, output: None }
     }
 
     pub fn fail(text: impl Into<String>) -> ToolResult {
-        ToolResult { content: vec![Content::Text(text.into())], is_error: true }
+        ToolResult { content: vec![Content::Text(text.into())], is_error: true, output: None }
+    }
+
+    fn with_output(mut self, output: Value) -> Self {
+        self.output = Some(output);
+        self
     }
 
     fn with_nested_memory(mut self, ws: &Workspace, path: &Path) -> ToolResult {
@@ -60,6 +66,33 @@ impl ToolResult {
             .collect();
         if self.is_error { json!({ "content": content, "isError": true }) } else { json!({ "content": content }) }
     }
+}
+
+const MAX_DIFF_BYTES: usize = 1 << 20;
+
+fn patch(before: &str, after: &str) -> Vec<Value> {
+    if before.len().max(after.len()) > MAX_DIFF_BYTES || before == after {
+        return vec![];
+    }
+    let diff = similar::TextDiff::configure().timeout(std::time::Duration::from_millis(200)).diff_lines(before, after);
+    diff.grouped_ops(3).into_iter().filter_map(|group| {
+        let first = group.first()?;
+        let last = group.last()?;
+        let old = first.old_range().start..last.old_range().end;
+        let new = first.new_range().start..last.new_range().end;
+        let mut lines = Vec::new();
+        for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
+            let line = change.value();
+            lines.push(format!("{}{}", change.tag(), line.strip_suffix('\n').unwrap_or(line)));
+            if change.missing_newline() {
+                lines.push("\\ No newline at end of file".to_owned());
+            }
+        }
+        Some(json!({
+            "oldStart": old.start + 1, "oldLines": old.len(), "newStart": new.start + 1,
+            "newLines": new.len(), "lines": lines
+        }))
+    }).collect()
 }
 
 pub struct InputError(pub String);
@@ -285,6 +318,33 @@ pub async fn run(name: &str, input: Object, ws: &Arc<Workspace>, cancel: &tokio_
 
 pub fn denied_message(tool: &str, path: &Path) -> String {
     format!("Permission to use {tool} on {} has been denied by your permission settings.", path.display())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tool_outputs_describe_the_visible_slice_and_the_actual_edits() {
+    use test_support::{call, workspace};
+    let (dir, ws) = workspace(&[("a.txt", "one\ntwo\nthree\n"), ("b.txt", "two\ntwo\n")]);
+    let read = call(&ws, "Read", json!({ "file_path": "a.txt", "offset": 2, "limit": 1 })).await.output.unwrap();
+    assert_eq!(read["file"], json!({ "filePath": dir.join("a.txt"), "startLine": 2, "totalLines": 3, "numLines": 1, "content": "two" }));
+    let glob = call(&ws, "Glob", json!({ "pattern": "*.txt" })).await.output.unwrap();
+    assert_eq!(glob["numFiles"], 2);
+    let grep = call(&ws, "Grep", json!({ "pattern": "two", "output_mode": "count" })).await.output.unwrap();
+    assert_eq!(grep["numMatches"], 3);
+    assert_eq!(grep["numFiles"], 2);
+    let edit = call(&ws, "Edit", json!({ "file_path": "a.txt", "old_string": "two", "new_string": "second" })).await.output.unwrap();
+    assert_eq!(edit["originalFile"], "one\ntwo\nthree\n");
+    assert_eq!(edit["replaceAll"], false);
+    assert_eq!(edit["structuredPatch"][0]["lines"], json!([" one", "-two", "+second", " three"]));
+    let update = call(&ws, "Write", json!({ "file_path": "a.txt", "content": "updated\n" })).await.output.unwrap();
+    assert_eq!(update["type"], "update");
+    assert_eq!(update["originalFile"], "one\nsecond\nthree\n");
+    assert_eq!(update["structuredPatch"][0]["oldLines"], 3);
+    let create = call(&ws, "Write", json!({ "file_path": "new.txt", "content": "created" })).await.output.unwrap();
+    assert_eq!(create["type"], "create");
+    assert!(create["originalFile"].is_null());
+    assert!(call(&ws, "Read", json!({ "file_path": "absent.txt" })).await.output.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]

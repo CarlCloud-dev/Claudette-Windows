@@ -70,6 +70,64 @@ fn object_entry<'a>(parent: &'a mut Object, key: &str) -> &'a mut Object {
     parent.get_mut(key).and_then(Value::as_object_mut).expect("just made an object")
 }
 
+#[derive(Default)]
+struct ToolOutputs {
+    pending: HashMap<String, (String, Value)>,
+    ready: HashMap<String, Value>,
+}
+
+impl ToolOutputs {
+    fn remember(&mut self, frame: &mut Object) {
+        let Some(blocks) = frame.get_mut("message").and_then(|m| m.get_mut("content")).and_then(Value::as_array_mut) else { return };
+        for block in blocks {
+            if block["type"] != "tool_use" {
+                continue;
+            }
+            let Some(name) = block["name"].as_str().and_then(|n| n.strip_prefix(PREFIX)).filter(|n| is_local_tool(n)) else { continue };
+            let Some(id) = block["id"].as_str() else { continue };
+            self.pending.insert(id.to_owned(), (name.to_owned(), block["input"].clone()));
+            if name == "Edit" && let Some(input) = block["input"].as_object_mut() {
+                input.entry("replace_all").or_insert(Value::Bool(false));
+            }
+        }
+    }
+
+    fn claim(&mut self, params: &Value) -> Option<String> {
+        let name = params.get("name")?.as_str()?;
+        let id = if let Some(id) = params.get("_meta").and_then(|m| m.get("claudecode/toolUseId")).and_then(Value::as_str) {
+            if self.pending.get(id).is_some_and(|(tool, _)| tool != name) {
+                return None;
+            }
+            id.to_owned()
+        } else {
+            let args = params.get("arguments")?;
+            let mut matches = self.pending.iter().filter(|(_, (tool, input))| tool == name && input == args);
+            let (id, _) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            id.clone()
+        };
+        self.pending.remove(&id);
+        Some(id)
+    }
+
+    fn attach(&mut self, frame: &mut Object, mirror: bool, retain: bool) {
+        let Some(blocks) = frame.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else { return };
+        let mut results = blocks.iter().filter(|b| b["type"] == "tool_result");
+        let Some(block) = results.next() else { return };
+        if results.next().is_some() || block["is_error"] == true {
+            return;
+        }
+        let Some(id) = block["tool_use_id"].as_str() else { return };
+        let output = if retain { self.ready.get(id).cloned() } else { self.ready.remove(id) };
+        if let Some(output) = output {
+            let key = if mirror { "toolUseResult" } else { "tool_use_result" };
+            frame.insert(key.into(), output);
+        }
+    }
+}
+
 pub struct Relay {
     pub policy: Policy,
     ws: Arc<Workspace>,
@@ -83,6 +141,7 @@ pub struct Relay {
     calls: Mutex<HashMap<String, CancellationToken>>,
     rpc_calls: Mutex<HashMap<String, CancellationToken>>,
     withdrawn: Mutex<HashSet<String>>,
+    outputs: Mutex<ToolOutputs>,
     own_requests: Arc<AtomicU64>,
     elicitations: Arc<Mutex<HashMap<String, (String, Value)>>>,
     paths: PathMap,
@@ -148,6 +207,7 @@ impl Relay {
             calls: Mutex::new(HashMap::new()),
             rpc_calls: Mutex::new(HashMap::new()),
             withdrawn: Mutex::new(HashSet::new()),
+            outputs: Mutex::default(),
             own_requests: Arc::new(AtomicU64::new(0)),
             elicitations: Arc::default(),
             paths: PathMap::new(&ws.root),
@@ -452,7 +512,24 @@ impl Relay {
                 Intercepted::Pass => {}
             }
         }
+        if line.contains("\"tool_use\"") && line.contains(PREFIX)
+            && let Some(mut frame) = parse_object(line)
+            && str_field(&frame, "type") == Some("assistant")
+        {
+            self.outputs.lock().unwrap().remember(&mut frame);
+            self.send_host(self.map_paths(&unprefix(&Value::Object(frame).to_string())));
+            return None;
+        }
+        if line.contains("\"tool_result\"")
+            && let Some(mut frame) = parse_object(&self.map_paths(&unprefix(line)))
+            && str_field(&frame, "type") == Some("user")
+        {
+            self.outputs.lock().unwrap().attach(&mut frame, false, self.host_mirror);
+            self.send_host(Value::Object(frame).to_string());
+            return None;
+        }
         if line.contains("\"type\":\"result\"") {
+            *self.outputs.lock().unwrap() = ToolOutputs::default();
             crate::peers::set_status(crate::peers::Status::Idle);
             self.turn.send_modify(|turn| turn.running = false);
         }
@@ -501,7 +578,16 @@ impl Relay {
                 if let Some(local) = str_field(&frame, "filePath").and_then(|f| self.mirror.local_path(f)) {
                     frame.insert("filePath".into(), json!(local.to_string_lossy()));
                 }
-                self.send_host(self.map_paths(&serde_json::to_string(&frame).unwrap_or_default()));
+                let mapped = self.map_paths(&unprefix(&Value::Object(frame).to_string()));
+                if let Some(mut frame) = parse_object(&mapped) {
+                    if let Some(entries) = frame.get_mut("entries").and_then(Value::as_array_mut) {
+                        let mut outputs = self.outputs.lock().unwrap();
+                        for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                            outputs.attach(entry, true, true);
+                        }
+                    }
+                    self.send_host(Value::Object(frame).to_string());
+                }
                 Intercepted::Handled
             }
             Some("system") => {
@@ -531,14 +617,21 @@ impl Relay {
         {
             call.cancel();
         }
-        let handled = tokio::spawn({
-            let (endpoint, cancel) = (endpoint.clone(), cancel.clone());
-            async move { endpoint.handle(message, cancel).await }
-        })
-        .await;
-        let response = match handled {
-            Ok(response) => response,
-            Err(e) => rpc.map(|id| rpc_error(id, INTERNAL_ERROR, &e.to_string())),
+        let tool_id = if matches!(endpoint, Endpoint::Local(_)) && str_field(&message, "method") == Some("tools/call") {
+            message.get("params").and_then(|params| self.outputs.lock().unwrap().claim(params))
+        } else {
+            None
+        };
+        let handled = tokio::spawn(async move {
+            match endpoint {
+                Endpoint::Local(local) => local.handle_with_output(&message, &cancel).await,
+                Endpoint::Bridge(bridge) => bridge.handle(&message, &cancel).await.map(|reply| (reply, None)),
+            }
+        }).await;
+        let (response, output) = match handled {
+            Ok(Some((response, output))) => (Some(response), output),
+            Ok(None) => (None, None),
+            Err(e) => (rpc.map(|id| rpc_error(id, INTERNAL_ERROR, &e.to_string())), None),
         };
         self.calls.lock().unwrap().remove(&request_id);
         if let Some(key) = &rpc_key {
@@ -546,6 +639,9 @@ impl Relay {
         }
         if self.withdrawn.lock().unwrap().remove(&request_id) {
             return;
+        }
+        if let (Some(id), Some(output)) = (tool_id, output) {
+            self.outputs.lock().unwrap().ready.insert(id, output);
         }
         self.answer_mcp(&request_id, response);
     }
@@ -783,6 +879,61 @@ mod tests {
         task.await.unwrap();
         assert_eq!(s.to_claude(), Vec::<Value>::new());
         assert_eq!(s.to_host(), Vec::<Value>::new());
+    }
+
+    #[tokio::test]
+    async fn concurrent_outputs_stay_local_and_follow_their_tool_use_ids() {
+        let mut s = Setup::new(&[]);
+        let input = |path: &str| json!({ "file_path": path });
+        let read = |id: &str, path: &str| json!({ "type": "tool_use", "name": "mcp__cc__Read", "id": id, "input": input(path) });
+        for path in ["first", "second"] {
+            std::fs::write(s.dir.join(path), format!("body-{path}")).unwrap();
+        }
+        s.from_claude(json!({ "type": "assistant", "message": { "content": [read("a", "first"), read("b", "second")] } })).await;
+        let call = |id: &str, params: Value| json!({
+            "type": "control_request", "request_id": id, "request": { "subtype": "mcp_message", "server_name": "cc",
+                "message": { "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params } }
+        });
+        let b = s.relay.from_claude(&call("rb", json!({ "name": "Read", "arguments": input("second") })).to_string()).unwrap();
+        let a = s.relay.from_claude(&call("ra", json!({
+            "name": "Read", "arguments": input("first"), "_meta": { "claudecode/toolUseId": "a" }
+        })).to_string()).unwrap();
+        a.await.unwrap();
+        b.await.unwrap();
+        let replies = s.to_claude();
+        assert_eq!(replies.len(), 2);
+        for reply in replies {
+            let result = &reply["response"]["response"]["mcp_response"]["result"];
+            assert_eq!(result.as_object().unwrap().len(), 1);
+            assert!(result["content"].is_array());
+        }
+        let user = |id: &str| json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id }] } });
+        for id in ["other", "a", "b"] {
+            s.from_claude(user(id)).await;
+        }
+        let host = s.to_host();
+        assert!(host[1].get("tool_use_result").is_none());
+        assert_eq!(host[2]["tool_use_result"]["file"]["content"], "body-first");
+        assert_eq!(host[3]["tool_use_result"]["file"]["content"], "body-second");
+        s.from_claude(json!({ "type": "result" })).await;
+        assert!(s.relay.outputs.lock().unwrap().ready.is_empty());
+    }
+
+    #[test]
+    fn a_mirror_cannot_consume_the_live_result_or_replace_an_error() {
+        let mut outputs = ToolOutputs::default();
+        outputs.ready.insert("a".into(), json!({ "stdout": "out" }));
+        let mut frame = parse_object(r#"{"message":{"content":[{"type":"tool_result","tool_use_id":"a"}]}}"#).unwrap();
+        let mut mirror = frame.clone();
+        outputs.attach(&mut mirror, true, true);
+        assert_eq!(mirror["toolUseResult"]["stdout"], "out");
+        let mut failed = frame.clone();
+        failed.get_mut("message").unwrap()["content"][0]["is_error"] = json!(true);
+        outputs.attach(&mut failed, false, false);
+        assert!(!failed.contains_key("tool_use_result"));
+        outputs.attach(&mut frame, false, false);
+        assert_eq!(frame["tool_use_result"]["stdout"], "out");
+        assert!(outputs.ready.is_empty());
     }
 
     #[tokio::test]

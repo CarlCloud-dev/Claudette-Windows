@@ -28,11 +28,15 @@ pub fn definition() -> ToolDefinition {
 pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
     let path = ws.resolve(str_arg(input, "file_path")?);
     let content = str_arg(input, "content")?;
+    let mut original = None;
     let existed = match std::fs::metadata(&path) {
         Ok(meta) if meta.is_dir() => return Ok(ToolResult::fail(format!("EISDIR: {} is a directory", path.display()))),
-        Ok(_) => {
+        Ok(meta) => {
             if let Some(stale) = ws.check_fresh(&path) {
                 return Ok(ToolResult::fail(stale));
+            }
+            if meta.len() <= super::MAX_DIFF_BYTES as u64 && meta.is_file() && !ws.rules.read_denied(&path) {
+                original = std::fs::read_to_string(&path).ok();
             }
             true
         }
@@ -51,5 +55,9 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
         format!("The file {} has been updated successfully.", path.display())
     } else {
         format!("File created successfully at: {}", path.display())
-    }).with_nested_memory(ws, &path))
+    }).with_output(json!({
+        "type": if existed { "update" } else { "create" }, "filePath": path, "content": content,
+        "structuredPatch": original.as_deref().map(|old| super::patch(old, content)).unwrap_or_default(),
+        "originalFile": original
+    })).with_nested_memory(ws, &path))
 }

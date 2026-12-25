@@ -62,8 +62,18 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
         }
         let bytes = std::fs::read(&path).map_err(|e| super::InputError(e.to_string()))?;
         ws.mark_read(&path);
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        return Ok(ToolResult { content: vec![Content::Image { data, mime_type }], is_error: false }.with_nested_memory(ws, &path));
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let mut file = json!({ "base64": data, "type": mime_type, "originalSize": bytes.len() });
+        if let Ok(size) = imagesize::blob_size(&bytes) {
+            file["dimensions"] = json!({
+                "originalWidth": size.width, "originalHeight": size.height,
+                "displayWidth": size.width, "displayHeight": size.height
+            });
+        }
+        return Ok(ToolResult {
+            content: vec![Content::Image { data, mime_type }], is_error: false,
+            output: Some(json!({ "type": "image", "file": file })),
+        }.with_nested_memory(ws, &path));
     }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -71,8 +81,10 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
     };
     if ext == "ipynb" {
         ws.mark_read(&path);
-        if let Ok(text) = notebook::render(&String::from_utf8_lossy(&bytes)) {
-            return Ok(ToolResult::ok(text).with_nested_memory(ws, &path));
+        if let Ok((text, cells)) = notebook::render(&String::from_utf8_lossy(&bytes)) {
+            return Ok(ToolResult::ok(text).with_output(json!({
+                "type": "notebook", "file": { "filePath": path, "cells": cells }
+            })).with_nested_memory(ws, &path));
         }
     }
     if bytes[..bytes.len().min(8192)].contains(&0) {
@@ -84,23 +96,31 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
     if lines.last() == Some(&"") {
         lines.pop();
     }
-    if lines.is_empty() {
-        return Ok(ToolResult::ok("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>").with_nested_memory(ws, &path));
-    }
     let start = opt_num(input, "offset")?.map(|n| n.floor().max(1.0) as usize).unwrap_or(1);
+    let success = |message: String, slice: &[&str]| {
+        ToolResult::ok(message).with_output(json!({
+            "type": "text", "file": {
+                "filePath": path, "content": slice.join("\n"), "numLines": slice.len(),
+                "startLine": start, "totalLines": lines.len().max(1)
+            }
+        })).with_nested_memory(ws, &path)
+    };
+    if lines.is_empty() {
+        return Ok(success("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>".into(), &[""]));
+    }
     if start > lines.len() {
-        return Ok(ToolResult::ok(format!(
+        return Ok(success(format!(
             "<system-reminder>Warning: the file exists but is shorter than the provided offset ({start}). The file has {} lines.</system-reminder>",
             lines.len()
-        )).with_nested_memory(ws, &path));
+        ), &[]));
     }
     let limit = opt_num(input, "limit")?.map(|n| n.floor().max(1.0) as usize).unwrap_or(DEFAULT_LIMIT);
-    let truncated: Vec<String> = lines[start - 1..(start - 1 + limit).min(lines.len())]
+    let truncated: Vec<String> = lines[start - 1..(start - 1).saturating_add(limit).min(lines.len())]
         .iter()
         .map(|line| if line.chars().count() > MAX_LINE { format!("{}…", line.chars().take(MAX_LINE).collect::<String>()) } else { (*line).to_owned() })
         .collect();
     let refs: Vec<&str> = truncated.iter().map(String::as_str).collect();
-    Ok(ToolResult::ok(numbered(&refs, start)).with_nested_memory(ws, &path))
+    Ok(success(numbered(&refs, start), &refs))
 }
 
 #[cfg(test)]

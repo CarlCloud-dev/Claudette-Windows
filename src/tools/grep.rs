@@ -253,26 +253,46 @@ pub async fn run(input: &Object, ws: &Workspace, cancel: &CancellationToken) -> 
         if opts.mode == Mode::FilesWithMatches {
             entries.sort_by_cached_key(|p| std::cmp::Reverse(modified(p)));
         }
-        Ok(entries)
+        Ok((entries, target))
     })
     .await
     .map_err(|e| InputError(e.to_string()))?;
-    let entries = match found {
+    let (entries, target) = match found {
         Ok(entries) => entries,
         Err(message) => return Ok(ToolResult::fail(message)),
     };
     let total = entries.len();
     let shown: Vec<String> = entries.into_iter().skip(skip).take(if head > 0 { head } else { usize::MAX }).collect();
     let more = if total > skip + shown.len() { format!("\n(Showing {} of {total}; use offset and head_limit for more.)", shown.len()) } else { String::new() };
+    let mut output = match mode {
+        Mode::FilesWithMatches => json!({ "mode": "files_with_matches", "numFiles": shown.len(), "filenames": shown, "totalFiles": total }),
+        Mode::Content => json!({ "mode": "content", "numFiles": 0, "filenames": [], "totalLines": total }),
+        Mode::Count => {
+            let mut filenames = Vec::new();
+            let mut matches = 0usize;
+            for line in &shown {
+                let (file, count) = line.rsplit_once(':').map_or_else(
+                    || (target.display().to_string(), line.as_str()),
+                    |(path, n)| (path.to_owned(), n),
+                );
+                filenames.push(file);
+                matches += count.parse::<usize>().unwrap_or_default();
+            }
+            json!({ "mode": "count", "numFiles": filenames.len(), "filenames": filenames, "numMatches": matches })
+        }
+    };
+    if skip > 0 {
+        output["appliedOffset"] = json!(skip);
+    }
+    if !more.is_empty() {
+        output["appliedLimit"] = json!(head);
+    }
     if mode == Mode::FilesWithMatches {
         return Ok(ToolResult::ok(if total == 0 {
             "No files found".to_owned()
         } else {
             format!("Found {total} file{}\n{}{more}", if total == 1 { "" } else { "s" }, shown.join("\n"))
-        }));
-    }
-    if total == 0 {
-        return Ok(ToolResult::ok("No matches found"));
+        }).with_output(output));
     }
     let mut text = shown.join("\n");
     if text.len() > MAX_OUTPUT {
@@ -283,7 +303,11 @@ pub async fn run(input: &Object, ws: &Workspace, cancel: &CancellationToken) -> 
         text.truncate(cut);
         text.push_str("\n(output truncated)");
     }
-    Ok(ToolResult::ok(text + &more))
+    if mode == Mode::Content {
+        output["content"] = json!(text);
+        output["numLines"] = json!(shown.len());
+    }
+    Ok(ToolResult::ok(if total == 0 { "No matches found".into() } else { text + &more }).with_output(output))
 }
 
 #[cfg(test)]

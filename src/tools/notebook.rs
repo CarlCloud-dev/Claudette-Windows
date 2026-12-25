@@ -53,19 +53,39 @@ fn cell_id(cell: &Value, index: usize) -> String {
     cell.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| format!("cell-{index}"))
 }
 
-pub fn render(text: &str) -> Result<String, String> {
+fn language(nb: &Object) -> &str {
+    nb.get("metadata").and_then(|m| m.pointer("/language_info/name")).and_then(Value::as_str).unwrap_or("python")
+}
+
+pub fn render(text: &str) -> Result<(String, Vec<Value>), String> {
     let mut nb = parse(text)?;
-    Ok(cells(&mut nb)
+    let language = language(&nb).to_owned();
+    let mut structured = vec![];
+    let text = cells(&mut nb)
         .iter()
         .enumerate()
         .map(|(index, cell)| {
             let outputs: Vec<String> = cell.get("outputs").and_then(Value::as_array).map(|o| o.iter().map(output_text).filter(|t| !t.is_empty()).collect()).unwrap_or_default();
             let shown = if outputs.is_empty() { String::new() } else { format!("\n<outputs>\n{}\n</outputs>", outputs.join("\n")) };
             let kind = cell.get("cell_type").and_then(Value::as_str).unwrap_or("undefined");
-            format!("<cell id=\"{}\" type=\"{kind}\">\n{}{shown}\n</cell>", cell_id(cell, index), joined(cell.get("source")))
+            let id = cell_id(cell, index);
+            let source = joined(cell.get("source"));
+            let mut item = json!({ "cell_id": id, "cellType": kind, "source": source });
+            if kind == "code" {
+                item["language"] = json!(language);
+                if let Some(count) = cell.get("execution_count").filter(|n| n.is_number()) {
+                    item["execution_count"] = count.clone();
+                }
+            }
+            if !outputs.is_empty() {
+                item["outputs"] = Value::Array(outputs.iter().map(|text| json!({ "text": text })).collect());
+            }
+            structured.push(item);
+            format!("<cell id=\"{id}\" type=\"{kind}\">\n{source}{shown}\n</cell>")
         })
         .collect::<Vec<_>>()
-        .join("\n"))
+        .join("\n");
+    Ok((text, structured))
 }
 
 fn to_source(text: &str) -> Value {
@@ -148,6 +168,16 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
         },
     };
 
+    let mut output = json!({
+        "notebook_path": path, "edit_mode": mode, "new_source": source, "language": language(&nb)
+    });
+    if mode != "insert" && let Some(i) = index {
+        let cell = &cells(&mut nb)[i];
+        output["old_source"] = json!(joined(cell.get("source")));
+        output["old_cell_type"] = cell["cell_type"].clone();
+        output["cell_type"] = cell["cell_type"].clone();
+        output["cell_id"] = json!(cell_id(cell, i));
+    }
     let summary = match mode {
         "insert" => {
             let Some(kind @ ("code" | "markdown")) = cell_type else {
@@ -165,6 +195,8 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
             }
             let at = index.map_or(0, |i| i + 1);
             let id = cell_id(&cell, at);
+            output["cell_type"] = json!(kind);
+            output["cell_id"] = json!(id);
             cells(&mut nb).insert(at, cell);
             format!("Inserted cell {id}")
         }
@@ -188,16 +220,24 @@ pub fn run(input: &Object, ws: &Workspace) -> ToolOutcome {
                 cell["execution_count"] = Value::Null;
                 cell["outputs"] = json!([]);
             }
+            output["cell_type"] = cell["cell_type"].clone();
             format!("Updated cell {id}")
         }
         other => return Ok(ToolResult::fail(format!("Unknown edit_mode: {other}"))),
     };
 
-    if let Err(e) = std::fs::write(&path, serialize(&nb)) {
+    let updated = serialize(&nb);
+    if let Err(e) = std::fs::write(&path, &updated) {
         return Ok(ToolResult::fail(format!("Could not write {shown}: {e}")));
     }
     ws.mark_read(&path);
-    Ok(ToolResult::ok(format!("{summary} in {shown}")).with_nested_memory(ws, &path))
+    let result = ToolResult::ok(format!("{summary} in {shown}")).with_nested_memory(ws, &path);
+    if text.len().max(updated.len()) > super::MAX_DIFF_BYTES || ws.rules.read_denied(&path) {
+        return Ok(result);
+    }
+    output["original_file"] = Value::String(text);
+    output["updated_file"] = Value::String(updated);
+    Ok(result.with_output(output))
 }
 
 #[cfg(test)]
@@ -211,10 +251,16 @@ mod tests {
     async fn reads_cells_and_edits_by_id() {
         let (dir, ws) = workspace(&[("n.ipynb", NB)]);
         let path = dir.join("n.ipynb");
-        let shown = text(&call(&ws, "Read", json!({ "file_path": path })).await);
+        let read = call(&ws, "Read", json!({ "file_path": path })).await;
+        let shown = text(&read);
+        assert_eq!(read.output.unwrap()["file"]["cells"][0]["cell_id"], "a1");
         assert!(shown.contains("x = 1\nx"), "{shown}");
         let r = call(&ws, "NotebookEdit", json!({ "notebook_path": path, "cell_id": "a1", "new_source": "y = 2\ny" })).await;
         assert!(!r.is_error, "{}", text(&r));
+        let output = r.output.unwrap();
+        assert_eq!(output["original_file"], NB);
+        assert_eq!(output["updated_file"], std::fs::read_to_string(&path).unwrap());
+        assert_eq!(output["old_source"], "x = 1\nx");
         call(&ws, "NotebookEdit", json!({ "notebook_path": path, "cell_id": "a1", "edit_mode": "insert", "cell_type": "markdown", "new_source": "# hi" })).await;
         let nb: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(nb["cells"][0]["source"], json!(["y = 2\n", "y"]));
